@@ -25,7 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import streamlit as st
@@ -33,10 +33,12 @@ import streamlit.components.v1 as components
 
 import config
 import history
+import schwab_quotes
 from stocks_shared.csv_merge import (
     MergeError,
     detect_brokerage,
-    file_tickers,
+    file_symbols,
+    latest_date,
     merge_csv,
     norm,
 )
@@ -63,7 +65,13 @@ def _stamp(path: Path) -> float:
 
 @st.cache_data(show_spinner=False)
 def _tickers(path_str: str, brokerage: str, _mtime: float) -> set[str]:
-    return file_tickers(path_str, brokerage)
+    return file_symbols(path_str, brokerage)
+
+
+@st.cache_data(show_spinner=False)
+def _latest(path_str: str, brokerage: str, _mtime: float) -> str:
+    d = latest_date(path_str, brokerage)
+    return d.strftime("%b %d, %Y") if d else "—"
 
 
 @st.cache_data(show_spinner="Comparing files…")
@@ -108,7 +116,10 @@ def _route(path: Path, brokerage: str | None, accounts):
     """Pick the account a candidate export belongs to.
 
     Brokerage narrows it; ticker overlap with each account's current CSV
-    picks between the several accounts most brokerages have.
+    picks between the several accounts most brokerages have. Overlap is
+    counted over every symbol either file mentions — dividends included —
+    not just the tickers the parser builds positions for (see
+    csv_merge.file_symbols).
     """
     if brokerage is None:
         return None, "unrecognized format"
@@ -179,6 +190,8 @@ def _merge_status(path: Path, acct) -> str:
         bits.append(f"{len(result.added)} new")
     if result.replaced:
         bits.append(f"{len(result.replaced)} updated")
+    if result.superseded:
+        bits.append(f"{len(result.superseded)} pending settled")
     return "🟢 " + ", ".join(bits) if bits else "already merged"
 
 
@@ -317,20 +330,24 @@ def panel_merge(accounts):
         st.error(error)
         return
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Added", len(result.added))
     c2.metric("Replaced", len(result.replaced))
     c3.metric("Unchanged", len(result.unchanged))
     c4.metric("Only in existing", len(result.existing_only))
+    c5.metric("Pending superseded", len(result.superseded))
+    rows_before = (len(result.unchanged) + len(result.replaced)
+                   + len(result.existing_only) + len(result.superseded))
     st.caption(
-        f"`{target.name}` would go from {len(result.unchanged) + len(result.replaced) + len(result.existing_only)} "
+        f"`{target.name}` would go from {rows_before} "
         f"to {result.total_rows} rows — and from {result.txn_before} to "
         f"{result.txn_after} transactions as the {brokerage} parser reads "
         f"them. Verified: the merged file parses to exactly the union of "
         f"both inputs."
     )
 
-    already_merged = not result.added and not result.replaced
+    already_merged = (not result.added and not result.replaced
+                      and not result.superseded)
     if already_merged:
         st.info(
             f"Nothing new — every row in `{path.name}` is already in "
@@ -357,6 +374,23 @@ def panel_merge(accounts):
             )
             st.dataframe(_render_replaced(result, result.header),
                          hide_index=True, width="stretch")
+
+    if result.superseded:
+        with st.expander(
+            f"{len(result.superseded)} pending row(s) superseded", expanded=True
+        ):
+            st.caption(
+                f"Not-yet-settled rows in `{target.name}` whose date this "
+                f"export covers. The export carries the settled version — "
+                f"often with different wording and a cent's difference in "
+                f"price — so these are dropped rather than kept alongside it, "
+                f"which would book each trade twice."
+            )
+            st.dataframe(
+                [dict(zip([h.strip() for h in result.header], r))
+                 for r in result.superseded],
+                hide_index=True, width="stretch",
+            )
 
     if result.existing_only:
         with st.expander(f"{len(result.existing_only)} row(s) only in {target.name}"):
@@ -385,7 +419,8 @@ def panel_merge(accounts):
         help=("Nothing to merge — every row in this export is already in "
               f"{target.name}." if already_merged else
               f"Backs up {target.name}, then writes {len(result.added)} new "
-              f"and {len(result.replaced)} updated row(s) into it."),
+              f"and {len(result.replaced)} updated row(s) into it, dropping "
+              f"{len(result.superseded)} superseded pending row(s)."),
     ):
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         backup = BACKUP_DIR / f"{target.stem}.{datetime.now():%Y%m%dT%H%M%S}.csv"
@@ -399,14 +434,15 @@ def panel_merge(accounts):
         history.record(
             "merge", file=path.name, target=target.name, account=acct.name,
             added=len(result.added), replaced=len(result.replaced),
-            unchanged=len(result.unchanged), rows=result.total_rows,
+            superseded=len(result.superseded), unchanged=len(result.unchanged), rows=result.total_rows,
             txn_before=result.txn_before, txn_after=result.txn_after,
             backup=backup.relative_to(REPO_ROOT).as_posix(), archived=archive,
         )
         _clear_caches()
         st.success(
             f"Merged into `{target.name}` — {len(result.added)} added, "
-            f"{len(result.replaced)} replaced. Backup at "
+            f"{len(result.replaced)} replaced, {len(result.superseded)} "
+            f"pending superseded. Backup at "
             f"`{backup.relative_to(REPO_ROOT).as_posix()}`{moved}. "
             f"Run **{acct.name}** on the next panel to push it to the sheet."
         )
@@ -419,10 +455,12 @@ def _clear_caches():
 
 # ── Panel 2: Run ───────────────────────────────────────────────────────────
 
-#: Account (checkbox) / Brokerage / CSV / Updated / Run / Sheet link. Kept
+#: Account (checkbox) / Brokerage / CSV / Latest txn / Updated / Run /
+#: Sheet link. Latest txn is the newest transaction date in the CSV — where
+#: the next export needs to start; Updated is only the file's mtime. Kept
 #: narrow and left-packed: the earlier [3, 2] split pushed the details to
 #: 60% of a wide window, so a row read as two unrelated halves.
-_RUN_COLS = [3, 2, 3, 2, 1.4, 2]
+_RUN_COLS = [3, 2, 3, 2, 2, 1.4, 2]
 
 #: Lines of the live tail sent per output line, and the pixel height of the
 #: box holding it. The tail is short enough to fit without scrolling, so
@@ -539,7 +577,7 @@ def _render_last(status_slot, log_slot):
         log_slot.code("\n".join(st.session_state["run_log"]), language="text")
 
 
-def _execute_run(picked, status_slot, bar_slot, log_slot):
+def _execute_run(picked, status_slot, bar_slot, log_slot, rebuild=False):
     names = [a.name for a in picked]
     # The tracker names each account by CSV path rather than by its
     # config name, so map the stem back to something the user recognises.
@@ -556,6 +594,8 @@ def _execute_run(picked, status_slot, bar_slot, log_slot):
     # until an account finishes — so the run reads as hung. Unbuffered,
     # the stream is live and line-by-line, which is what drives the bar.
     argv = [sys.executable, "-u", str(TRACKER), "--accounts", *names]
+    if rebuild:
+        argv.append("--rebuild")
 
     n_accts = len(picked)
     done_accts = 0
@@ -631,7 +671,7 @@ def _execute_run(picked, status_slot, bar_slot, log_slot):
     st.session_state["run_summary"] = summary
     history.record(
         "run", accounts=names, exit_code=proc.returncode,
-        seconds=summary["seconds"], tickers=tickers,
+        seconds=summary["seconds"], tickers=tickers, rebuild=rebuild,
     )
     bar_slot.progress(1.0 if summary["ok"] else fraction(),
                       text=f"{tickers} ticker(s) across {n_accts} account(s)")
@@ -639,6 +679,49 @@ def _execute_run(picked, status_slot, bar_slot, log_slot):
     # The full log once the run is over: cheap now that it is written once
     # rather than per line, and the box it sits in scrolls.
     log_slot.code("\n".join(log), language="text")
+
+
+def _schwab_token_line():
+    """Whether option values without a Yahoo quote will be live or estimated.
+
+    Read only: the token is renewed with the scanner's tooling, which every
+    tool shares (one token file), so this says how rather than doing it.
+    """
+    configured, secs = schwab_quotes.token_seconds_left()
+    if not configured:
+        return                                  # no Schwab, nothing to say
+    renew = (
+        f"Renew from the repo root with `{schwab_quotes.RENEW_CMD}` "
+        f"(log in in the browser it opens), or from the options scanner: "
+        f"a Schwab scan that fails shows a **Re-authenticate** button. The "
+        f"scanner, dashboard and this tracker share the one token, and the "
+        f"next run here picks it up."
+    )
+    if secs is None or secs <= 0:
+        state = "has expired" if secs is not None else "was not found"
+        st.warning(
+            f"**Schwab token {state}.** Options Yahoo can't quote will be "
+            f"priced with a Black-Scholes estimate, labelled *(est.)* on "
+            f"the sheet. {renew}",
+            icon="🔑",
+        )
+        return
+    d, rem = divmod(int(secs), 86400)
+    h, rem = divmod(rem, 3600)
+    left = f"{d}d {h}h" if d else f"{h}h {rem // 60}m"
+    expires = (datetime.now() + timedelta(seconds=secs)).strftime("%a %b %d %I:%M %p")
+    if secs < 86400:
+        st.warning(
+            f"**Schwab token: {left} left** (expires {expires}). After that, "
+            f"options Yahoo can't quote fall back to an estimate. {renew}",
+            icon="🔑",
+        )
+    else:
+        st.caption(
+            f"🔑 Schwab token: {left} left (expires {expires}) — used for "
+            f"option quotes Yahoo is missing. To renew: "
+            f"`{schwab_quotes.RENEW_CMD}`."
+        )
 
 
 def panel_run(accounts):
@@ -655,8 +738,18 @@ def panel_run(accounts):
     st.caption(
         "Rebuilds each selected account's Google Sheet from its CSV. "
         "Selected accounts run in one process, serially, so the Yahoo price "
-        "cache is shared between them. Each run deletes and recreates every "
-        "ticker tab in that sheet; the Summary tabs are preserved."
+        "cache is shared between them. A closed ticker whose transactions "
+        "haven't changed keeps its existing tab — price frozen — instead of "
+        "being rebuilt."
+    )
+    # Above the rows, because it governs every way of starting a run: the
+    # per-row ▶ Run and the batch button alike.
+    st.checkbox(
+        "🔁 Rebuild all tabs (include unchanged closed positions)",
+        key="pc_rebuild",
+        help="Passes --rebuild: every closed tab is rebuilt and its frozen "
+             "stock price re-fetched from Yahoo. Slower — use it when a "
+             "closed tab looks stale or wrong.",
     )
 
     if not config.TOKEN_PATH.exists():
@@ -666,9 +759,11 @@ def panel_run(accounts):
             icon="🔐",
         )
 
+    _schwab_token_line()
+
     head = st.columns(_RUN_COLS)
     for col, label in zip(head, ["**Account**", "**Brokerage**", "**CSV**",
-                                 "**Updated**", "", ""]):
+                                 "**Latest txn**", "**Updated**", "", ""]):
         col.markdown(label)
 
     # Every row carries its own ▶ Run. The batch button lives beside the
@@ -688,14 +783,18 @@ def panel_run(accounts):
             c[2].caption(f"⚠️ `{csv_path.name}` missing")
         elif csv_path:
             c[2].caption(f"`{csv_path.name}`")
-            c[3].caption(_mtime_label(csv_path))
+            c[3].markdown(_latest(str(csv_path), acct.brokerage,
+                                  _stamp(csv_path)),
+                          help="Newest transaction date in this CSV — start "
+                               "your next export on or before it")
+            c[4].caption(_mtime_label(csv_path))
         # Read directly rather than via on_click: the dispatch below runs
         # after this loop, so the click is already visible by then.
-        if c[4].button("▶ Run", key=f"go_{acct.name}", type="primary",
+        if c[5].button("▶ Run", key=f"go_{acct.name}", type="primary",
                        disabled=missing,
                        help=f"Rebuild {acct.name}'s sheet now"):
             row_pick = acct
-        c[5].link_button(
+        c[6].link_button(
             "📊 Open sheet",
             f"https://docs.google.com/spreadsheets/d/{acct.sheet_id}",
             help=f"Open {acct.name}'s Google Sheet in a new tab",
@@ -750,10 +849,11 @@ def panel_run(accounts):
     # A row button runs that one account. It wins over the batch button
     # because it is the more specific instruction, and both cannot be
     # clicked in the same rerun anyway.
+    rebuild = st.session_state.get("pc_rebuild", False)
     if row_pick:
-        _execute_run([row_pick], status_slot, bar_slot, log_slot)
+        _execute_run([row_pick], status_slot, bar_slot, log_slot, rebuild)
     elif go:
-        _execute_run(picked, status_slot, bar_slot, log_slot)
+        _execute_run(picked, status_slot, bar_slot, log_slot, rebuild)
     elif st.session_state.get("run_log"):
         _render_last(status_slot, log_slot)
 
@@ -784,6 +884,7 @@ def _describe(e: dict) -> tuple[str, str]:
         ok = e.get("exit_code") == 0
         return accts, (("succeeded" if ok else
                         f"FAILED (exit {e.get('exit_code')})")
+                       + (" · full rebuild" if e.get("rebuild") else "")
                        + f" · {e.get('seconds', 0):.0f}s")
     return str(a), ""
 

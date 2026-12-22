@@ -4,6 +4,12 @@ import re
 import csv
 from collections import defaultdict
 
+from stocks_shared.corporate_actions import (
+    adjusted_deliverable,
+    deliverable_note,
+    merger_note,
+)
+
 # Trans codes treated as position-forming (options)
 _OPTION_CODES = {"STO", "BTC", "OEXP", "OASGN"}
 # Trans codes treated as position-forming (stocks)
@@ -175,6 +181,163 @@ def _parse_rows_to_transactions(rows):
     return transactions
 
 
+# ── Mergers ───────────────────────────────────────────────────────────────
+#
+# Robinhood records a stock-for-stock merger as two MRGS rows on one date —
+# the old ticker's shares out ("1200S") and the new ticker's in ("840") —
+# and, a day or so later, an OCA pair per open option: the old contract out
+# ("12") and the adjusted, digit-suffixed one in ("DVN1 ...", "12S"). See
+# stocks_shared.corporate_actions for how these are valued.
+
+_ADJ_ROOT_RE = re.compile(r"^([A-Z]+)\d+$")
+
+
+def _sort_key(row):
+    return (row[0][6:], row[0][:2], row[0][3:5])
+
+
+def _find_mergers(raw_rows):
+    """[{date, old, new, out_qty, in_qty}] for each MRGS out/in pair.
+
+    A date pairs when its out rows all name one ticker and its in rows
+    another, in equal numbers; conversions out of two tickers on one day
+    are ambiguous and left alone. Repeated rows pair one-to-one rather
+    than counting as ambiguous, so the output scales with the input — the
+    merge engine's verification parses rows alongside a second copy of
+    them, and a parser whose result changes with duplication fails it.
+    """
+    by_date = defaultdict(lambda: {"out": [], "in": []})
+    for row in raw_rows:
+        if (row.get("Trans Code") or "").strip() != "MRGS":
+            continue
+        qty_s = (row.get("Quantity") or "").strip()
+        if not re.search(r"\d", qty_s):
+            continue
+        side = "out" if qty_s.upper().endswith("S") else "in"
+        by_date[(row.get("Activity Date") or "").strip()][side].append(row)
+    def _one(rows):
+        return len({((r.get("Instrument") or "").strip(),
+                     (r.get("Quantity") or "").strip()) for r in rows}) == 1
+
+    mergers = []
+    for raw_date, g in by_date.items():
+        if (not g["out"] or len(g["out"]) != len(g["in"])
+                or not _one(g["out"]) or not _one(g["in"])):
+            continue
+        for out, inn in zip(g["out"], g["in"]):
+            mergers.append({
+                "date": parse_date(raw_date),
+                "old": (out.get("Instrument") or "").strip(),
+                "new": (inn.get("Instrument") or "").strip(),
+                "out_qty": _parse_qty(out.get("Quantity")),
+                "in_qty": _parse_qty(inn.get("Quantity")),
+            })
+    return [m for m in mergers if m["old"] and m["new"] and m["out_qty"]]
+
+
+def _find_adjustments(raw_rows, mergers):
+    """OCA pairs tied to a merger: [{date, merger, old, new, qty}], where
+    old/new are parsed descriptions (ticker, expiration, type, strike)."""
+    # Repeated merger rows pair into repeated (identical) mergers; any one
+    # of them stands for the event when matching its option adjustments.
+    by_old = {m["old"]: m for m in mergers}
+    by_new = {m["new"]: m for m in mergers}
+    olds, news = defaultdict(list), defaultdict(list)
+    for row in raw_rows:
+        if (row.get("Trans Code") or "").strip() != "OCA":
+            continue
+        parsed = _parse_opt_description(row.get("Description") or "")
+        if not parsed:
+            continue
+        inst = (row.get("Instrument") or "").strip()
+        day = parse_date((row.get("Activity Date") or "").strip())
+        m = _ADJ_ROOT_RE.match(inst)
+        if m and m.group(1) in by_new:
+            news[day].append((by_new[m.group(1)], parsed, row))
+        elif inst in by_old:
+            olds[day].append((by_old[inst], parsed, row))
+    # Pair old and new rows with the same merger, day and contract terms,
+    # one-to-one (see _find_mergers on why repeats must pair, not refuse).
+    groups = defaultdict(lambda: ([], []))
+    for day, rows in olds.items():
+        for m, p, r in rows:
+            groups[(day, m["old"], p[1:])][0].append((m, p, r))
+    for day, rows in news.items():
+        for m, p, r in rows:
+            groups[(day, m["old"], p[1:])][1].append((m, p, r))
+    adjustments = []
+    for (day, _old, _terms), (old_rows, new_rows) in groups.items():
+        if not old_rows or len(old_rows) != len(new_rows):
+            continue
+        for (m, old_p, _), (_, new_p, new_row) in zip(old_rows, new_rows):
+            adjustments.append({
+                "date": day, "merger": m, "old": old_p, "new": new_p,
+                "qty": _parse_qty(new_row.get("Quantity")),
+            })
+    return adjustments
+
+
+def _open_premium(transactions, symbol, through):
+    """(contracts, premium) still open on `symbol` as of date `through`."""
+    n, prem = 0.0, 0.0
+    for r in transactions:
+        if r[3] != symbol or r[2] not in ("Call", "Put") or r[6] == "":
+            continue
+        if _sort_key(r) > _sort_key([through]):
+            break
+        amt = float(r[9]) if r[9] != "" else 0.0
+        if r[1] in ("Sell to Open", "Buy to Open"):
+            n += float(r[6])
+        else:
+            n -= float(r[6])
+        prem += amt
+        if n <= 0:
+            n, prem = 0.0, 0.0
+    return n, prem
+
+
+def _apply_corporate_actions(ticker_transactions, mergers, adjustments):
+    """Add the merger and adjustment rows, in place."""
+    for m in mergers:
+        note = merger_note(m["old"], m["out_qty"], m["new"], m["in_qty"])
+        # Amounts stay blank for corporate_actions.resolve_merger_values,
+        # which prices them at market: a parser makes no network calls.
+        ticker_transactions.setdefault(m["old"], []).append([
+            m["date"], "Sell", "Stock", m["old"], "", "", m["out_qty"],
+            "", "", "", note])
+        ticker_transactions.setdefault(m["new"], []).append([
+            m["date"], "Buy", "Stock", m["new"], "", "", m["in_qty"],
+            "", "", "", note])
+
+    for a in adjustments:
+        m = a["merger"]
+        units = adjusted_deliverable(m["in_qty"] / m["out_qty"])
+        o_tk, o_exp, o_type, o_strike = a["old"]
+        n_tk, n_exp, n_type, n_strike = a["new"]
+        old_sym = _build_opt_symbol(o_tk, o_exp, o_strike, o_type)
+        new_sym = _build_opt_symbol(n_tk, n_exp, n_strike, n_type)
+        old_txns = ticker_transactions.setdefault(m["old"], [])
+        n_open, prem = _open_premium(sorted(old_txns, key=_sort_key),
+                                     old_sym, a["date"])
+        moved = round(prem * a["qty"] / n_open, 2) if n_open > 0 else 0.0
+        adj = deliverable_note(units, m["new"])
+        old_txns.append([
+            a["date"], "Buy to Close", o_type, old_sym, o_strike, o_exp,
+            a["qty"], "", "", -moved, f"Adjusted to {n_tk} ({adj})"])
+        new_txns = ticker_transactions.setdefault(m["new"], [])
+        # Later trades on the adjusted contract (a close, an assignment)
+        # deliver the same shares; mark them before adding the open.
+        for r in new_txns:
+            if r[3].split()[0] == n_tk and r[10] == "":
+                r[10] = adj
+        new_txns.append([
+            a["date"], "Sell to Open", n_type, new_sym, n_strike, n_exp,
+            a["qty"], "", "", moved, f"Adjusted from {old_sym} ({adj})"])
+
+    for rows in ticker_transactions.values():
+        rows.sort(key=_sort_key)
+
+
 def parse_all_transactions(filepath):
     """Parse a Robinhood all-transactions CSV.
 
@@ -188,8 +351,20 @@ def parse_all_transactions(filepath):
         for row in reader:
             raw_rows.append(row)
 
+    mergers = _find_mergers(raw_rows)
+    adjustments = _find_adjustments(raw_rows, mergers)
+    # An adjusted contract's rows (DVN1 ...) belong on the new ticker's tab.
+    merged_into = {mg["new"] for mg in mergers}
+    adjusted_root = {}
+    for row in raw_rows:
+        inst = (row.get("Instrument") or "").strip()
+        m = _ADJ_ROOT_RE.match(inst)
+        if m and m.group(1) in merged_into:
+            adjusted_root[inst] = m.group(1)
+
     # First pass: identify tickers that have real positions (buys/sells/options).
-    position_tickers = set()
+    # A merger's tickers count: the new one's dividends must attach to it.
+    position_tickers = {t for mg in mergers for t in (mg["old"], mg["new"])}
     for row in raw_rows:
         code = (row.get("Trans Code") or "").strip()
         instrument = (row.get("Instrument") or "").strip()
@@ -212,7 +387,7 @@ def parse_all_transactions(filepath):
             continue
 
         if (code in _OPTION_CODES or code in _STOCK_CODES) and instrument:
-            ticker_raw[instrument].append(row)
+            ticker_raw[adjusted_root.get(instrument, instrument)].append(row)
         elif code == "CDIV" and instrument in position_tickers:
             ticker_raw[instrument].append(row)
         elif code == "ACATI" and instrument in position_tickers:
@@ -224,4 +399,14 @@ def parse_all_transactions(filepath):
         t: _parse_rows_to_transactions(rows)
         for t, rows in ticker_raw.items()
     }
+    _apply_corporate_actions(ticker_transactions, mergers, adjustments)
+
+    # The MRGS / OCA rows now live on the position tabs as the rows above.
+    consumed = ({(mg["date"], "MRGS") for mg in mergers}
+                | {(a["date"], "OCA") for a in adjustments})
+    other_rows = [
+        r for r in other_rows
+        if (parse_date((r.get("Activity Date") or "").strip()),
+            (r.get("Trans Code") or "").strip()) not in consumed
+    ]
     return ticker_transactions, other_rows

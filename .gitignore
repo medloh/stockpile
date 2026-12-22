@@ -39,6 +39,10 @@ input/*
 # Positions console action log (what was merged/deleted/run, and when)
 positions/console_history.jsonl
 
+# Positions tracker: which closed ticker tabs are unchanged and can be kept
+positions/closed_cache.json
+positions/closed_cache.tmp
+
 # IDE
 .idea/
 .vscode/

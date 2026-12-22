@@ -379,3 +379,182 @@ class TestDetectBrokerage:
     def test_unknown_returns_none(self, tmp_path):
         p = write(tmp_path, "x.csv", "a,b,c\n1,2,3\n")
         assert detect_brokerage(p) is None
+
+
+# ── Merrill: classic layout vs. the newer settlement-date export ──────────
+
+MER_HDR = ('"Trade Date" ,"Settlement Date" ,"Account" ,"Description" ,"Type" '
+           ',"Symbol/ CUSIP" ,"Quantity" ,"Price" ,"Amount" ," "')
+MER_BOILER = (" CLIENT ENTERED. ML ACTED AS AGENT. ORDERS MAY BE ROUTED TO A "
+              "MERRILL LYNCH AFFILIATE")
+
+# Classic export, carrying a stock buy plus an option open that were still
+# pending on the day it was taken — the state merrill.csv was in.
+MER_CLASSIC = (
+    MER_HDR + "\n"
+    '"07/13/2026" ,"07/14/2026 Pending" ,"IRA-Edge 6B1-50X02" ,"Purchase  UBER TECHNOLOGIES INC" ,"" ,"UBER" ,"15" ,"$74.75" ,"-$1,121.32" ,""\n'
+    '"07/13/2026" ,"07/14/2026 Pending" ,"IRA-Edge 6B1-50X02" ,"Sell CALL ETSY 00090 ETSY INC SHS EXP 01-21-28" ,"" ,"ETSY#A2128D900000" ,"-1" ,"$19.73" ,"$1,972.31" ,""\n'
+    '"06/15/2026" ,"06/15/2026" ,"IRA-Edge 6B1-50X02" ,"Dividend ALPHABET INC SHS CL A HOLDING 100.0000 PAY DATE 06/15/2026" ,"" ,"GOOGL" ,"" ,"" ,"$22.00" ,""\n'
+    '"05/01/2026" ,"05/04/2026" ,"IRA-Edge 6B1-50X02" ,"Purchase  ALPHABET INC SHS CL A' + MER_BOILER + '" ,"" ,"GOOGL" ,"100" ,"$150.00" ,"-$15,000.00" ,""\n'
+)
+
+MER_SETTLEMENT = (
+    '"Exported on: 10/25/2026 11:39 AM ET"\r\n\r\n'
+    '"Selected account(s): IRA-Edge 6B1-50X02"\r\n\r\n'
+    '"Settlement date","Description","Type","Symbol/ CUSIP","Quantity","Price","Amount"\r\n'
+    '"09/14/2026","Dividend ALPHABET INC SHS CL A HOLDING 100.0000 PAY DATE 09/14/2026","Dividends/ Interest","GOOGL","--","--","+$22.00"\r\n'
+    '"07/14/2026","Purchase UBER TECHNOLOGIES INC' + MER_BOILER + '","Trades/ Securities","UBER","15","$74.76","-$1,121.33"\r\n'
+    '"07/14/2026","Option Sale CALL ETSY 00090 ETSY INC SHS EXP 01-21-28 ETSY JAN 90.00000' + MER_BOILER + '","Trades/ Securities","ETSY#A2128D900000","-1","$19.73","+$1,972.31"\r\n'
+    '"Total Jul 2026 - Oct 2026","","","","","","+$872.98"\r\n'
+)
+
+
+class TestMerrillSettlementLayout:
+    def test_detected_as_merrill(self, tmp_path):
+        assert detect_brokerage(write(tmp_path, "m.csv", MER_SETTLEMENT)) == "merrill"
+
+    def test_rewritten_into_classic_columns(self):
+        from stocks_shared.parsers.merrill import read_settlement_layout
+        header, rows = read_settlement_layout(MER_SETTLEMENT)
+        assert [h.strip() for h in header][:3] == ["Trade Date", "Settlement Date", "Account"]
+        div, uber, etsy = rows                     # "Total ..." footer dropped
+        assert div[0] == div[1] == "09/14/2026", "dividends post on settlement"
+        assert div[6] == div[7] == "", '"--" becomes blank'
+        assert div[8] == "$22.00", 'leading "+" stripped'
+        assert uber[0] == "07/13/2026", "trade date = one trading day earlier"
+        assert uber[2] == "IRA-Edge 6B1-50X02", "account from the preamble"
+
+    @pytest.mark.parametrize("settle,desc,trade", [
+        ("07/14/2026", "Purchase UBER", "07/13/2026"),
+        ("07/13/2026", "Option Sale CALL X", "07/10/2026"),    # over a weekend
+        ("07/06/2026", "Purchase UBER", "07/02/2026"),         # Jul 3 observed
+        ("04/06/2026", "Option Purchase PUT X", "04/02/2026"), # Good Friday
+        ("03/01/2024", "Purchase UBER", "02/28/2024"),         # T+2 era equity
+        ("03/01/2024", "Option Sale CALL X", "02/29/2024"),    # options T+1
+        ("07/14/2026", "Sale-Option Assigned UBER", "07/14/2026"),
+        ("07/14/2026", "Option Expired CALL X", "07/14/2026"),
+    ])
+    def test_trade_date_inference(self, settle, desc, trade):
+        from stocks_shared.parsers.merrill import _infer_trade_date
+        assert _infer_trade_date(settle, desc) == trade
+
+    def test_parser_reads_settlement_layout(self, tmp_path):
+        from stocks_shared.parsers.merrill import parse_all_transactions
+        txns, _ = parse_all_transactions(write(tmp_path, "m.csv", MER_SETTLEMENT))
+        assert txns["UBER"][0][:2] == ["07/13/2026", "Buy"]
+        assert txns["ETSY"][0][1] == "Sell to Open"
+
+    def test_merge_supersedes_pending_rows(self, tmp_path):
+        """The settled export replaces pending rows instead of doubling them."""
+        old = write(tmp_path, "old.csv", MER_CLASSIC)
+        new = write(tmp_path, "new.csv", MER_SETTLEMENT)
+        r = merge_csv(old, new, "merrill")
+
+        assert len(r.superseded) == 2
+        assert len(r.added) == 3
+        assert len(r.existing_only) == 2, "older settled history kept"
+        assert "Pending" not in r.text
+        # 2 GOOGL rows + UBER + ETSY before; one more GOOGL dividend after.
+        assert (r.txn_before, r.txn_after) == (4, 5)
+
+    def test_pending_outside_export_range_kept(self, tmp_path):
+        """An export that does not reach the pending date proves nothing."""
+        old = write(tmp_path, "old.csv", MER_CLASSIC)
+        new = write(tmp_path, "new.csv", MER_SETTLEMENT.replace(
+            '"07/14/2026"', '"09/15/2026"'))
+        r = merge_csv(old, new, "merrill")
+        assert r.superseded == []
+
+    def test_self_merge_is_a_noop(self, tmp_path):
+        """Pending rows repeated verbatim are not dropped and re-added."""
+        old = write(tmp_path, "old.csv", MER_CLASSIC)
+        r = merge_csv(old, old, "merrill")
+        assert not r.added and not r.superseded and not r.replaced
+
+    def test_pending_rows_in_settlement_layout(self, tmp_path):
+        """'Pending 12/07/2026' rows are kept, not dropped as a footer."""
+        from stocks_shared.parsers.merrill import (
+            parse_all_transactions, read_settlement_layout)
+        text = MER_SETTLEMENT.replace(
+            '"Total Jul', '"Pending 07/16/2026","Buy UBER TECHNOLOGIES INC",'
+            '"Trades/ Securities","UBER","20","$65.52","-$1,310.40"\r\n'
+            '"Pending 07/15/2026","Option Purchase CALL ETSY 00090 ETSY INC '
+            'SHS EXP 01-21-28","Trades/ Securities","ETSY#A2128D900000","1",'
+            '"$3.70","-$370.65"\r\n"Total Jul')
+        _, rows = read_settlement_layout(text)
+        pend = [r for r in rows if "Pending" in r[1]]
+        assert [r[1] for r in pend] == ["07/16/2026 Pending",
+                                        "07/15/2026 Pending"]
+        assert pend[0][0] == "07/15/2026", "trade date from the pending date"
+
+        txns, _ = parse_all_transactions(write(tmp_path, "m.csv", text))
+        assert ["07/15/2026", "Buy"] in [t[:2] for t in txns["UBER"]]
+        assert "Buy to Close" in [t[1] for t in txns["ETSY"]]
+
+        # And the merge carries them into the classic file.
+        old = write(tmp_path, "old.csv", MER_CLASSIC)
+        r = merge_csv(old, write(tmp_path, "new.csv", text), "merrill")
+        assert "07/16/2026 Pending" in r.text
+
+    def test_reexport_after_merge_is_a_noop(self, tmp_path):
+        old = write(tmp_path, "old.csv", MER_CLASSIC)
+        new = write(tmp_path, "new.csv", MER_SETTLEMENT)
+        merged = write(tmp_path, "merged.csv", merge_csv(old, new, "merrill").text)
+        r = merge_csv(merged, new, "merrill")
+        assert not r.added and not r.replaced and not r.superseded
+
+
+# ── Routing signal ────────────────────────────────────────────────────────
+
+class TestFileSymbols:
+    @pytest.mark.parametrize("raw,ticker", [
+        ("UBER", "UBER"),
+        ("-UBER260618C120", "UBER"),            # Fidelity option
+        ("AAPL 07/23/2021 144.00 P", "AAPL"),   # Schwab option
+        ("BAC#A1626D350000", "BAC"),            # Merrill option
+        ("BRK.B", "BRK.B"),
+        ("SPAXX", None),                        # sweep fund
+        ("TFDXX", None),
+        ("674599CY9", None),                    # CUSIP
+        ("", None),
+    ])
+    def test_underlying(self, raw, ticker):
+        from stocks_shared.csv_merge import _underlying
+        assert _underlying(raw) == ticker
+
+    def test_dividend_only_symbols_count(self, tmp_path):
+        """The fid954 case: OXY/NKE are only dividends, UBER is the one trade.
+
+        The parser keeps only UBER (dividends attach to traded tickers), so
+        routing on parsed tickers sent this export to the account holding
+        UBER. The raw symbol column keeps all three.
+        """
+        from stocks_shared.csv_merge import file_symbols, file_tickers
+        p = write(tmp_path, "fid.csv", f"""
+{FID_HDR}
+10/27/2026,YOU BOUGHT UBER TECHNOLOGIES INC COM (UBER) (Margin),UBER,UBER TECHNOLOGIES INC COM,Margin,65.93,15,"","","","-988.88",19.46,10/28/2026
+10/15/2026,DIVIDEND RECEIVED OCCIDENTAL PETE CORP COM (OXY) (Margin),OXY,OCCIDENTAL PETE CORP COM,Margin,"",0,"","","",308,1008.34,""
+10/01/2026,DIVIDEND RECEIVED NIKE INC CLASS B COM NPV (NKE) (Margin),NKE,NIKE INC CLASS B COM NPV,Margin,"",0,"","","",194.75,700.34,""
+09/30/2026,DIVIDEND RECEIVED FIDELITY GOVERNMENT MONEY MARKET (SPAXX) (Cash),SPAXX,FIDELITY GOVERNMENT MONEY MARKET,Cash,"",0,"","","",1.41,505.59,""
+""")
+        assert file_tickers(p, "fidelity") == {"UBER"}
+        assert file_symbols(p, "fidelity") == {"UBER", "OXY", "NKE"}
+
+    def test_unreadable_file_is_empty(self, tmp_path):
+        from stocks_shared.csv_merge import file_symbols
+        assert file_symbols(write(tmp_path, "x.csv", "a,b\n1,2\n"), "fidelity") == set()
+
+
+# ── latest_date ───────────────────────────────────────────────────────────
+
+class TestLatestDate:
+    def test_newest_row_ignoring_footer(self, tmp_path):
+        from stocks_shared.csv_merge import latest_date
+        p = write(tmp_path, "f.csv", FID_INCOMING
+                  + '"Date downloaded 12/31/2099 10:16 am"\n')
+        assert latest_date(p, "fidelity").strftime("%m/%d/%Y") == "08/07/2026"
+
+    def test_unreadable_is_none(self, tmp_path):
+        from stocks_shared.csv_merge import latest_date
+        assert latest_date(tmp_path / "missing.csv", "fidelity") is None
+        assert latest_date(write(tmp_path, "x.csv", "junk\n"), "fidelity") is None

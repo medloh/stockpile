@@ -221,22 +221,37 @@ def fetch_option_chain_raw(client, ticker: str, min_dte: int,
         return None
 
 
+def _deliverable_units(opt: dict) -> float:
+    """Shares one contract delivers (100 unless merger-adjusted)."""
+    for d in opt.get("optionDeliverablesList") or []:
+        if d.get("assetType") == "STOCK" and d.get("deliverableUnits"):
+            return float(d["deliverableUnits"])
+    return 100.0
+
+
 def fetch_option_chain_schwab(client, ticker: str, exp_str: str):
     """Fetch a single expiration for roll close-cost lookup.
 
     Returns an object with .calls and .puts DataFrames (columns: strike, bid,
-    ask, lastPrice, volume, openInterest, volatility, delta, last_trade_ms) —
-    same interface as stocks_shared.yahoo.fetch_option_chain(). last_trade_ms is
-    the last print's epoch-ms (Schwab tradeTimeInLong), 0 when absent.
+    ask, lastPrice, volume, openInterest, volatility, delta, last_trade_ms,
+    root, deliverable) — same interface as stocks_shared.yahoo.
+    fetch_option_chain(). last_trade_ms is the last print's epoch-ms (Schwab
+    tradeTimeInLong), 0 when absent.
+
+    ``root`` and ``deliverable`` tell a merger-adjusted contract apart from
+    the standard one at the same strike: Schwab lists both in the
+    underlying's chain (``DVN1 ... C32`` delivering 70 DVN beside
+    ``DVN ... C32`` delivering 100). Callers that match on strike alone can
+    hit either; filter on ``root`` to be sure.
     """
     import datetime
     from schwab.client import Client
 
     _empty = SimpleNamespace(
         calls=pd.DataFrame(columns=["strike", "bid", "ask", "lastPrice", "volume", "openInterest",
-                  "volatility", "delta", "last_trade_ms"]),
+                  "volatility", "delta", "last_trade_ms", "root", "deliverable"]),
         puts=pd.DataFrame(columns=["strike", "bid", "ask", "lastPrice", "volume", "openInterest",
-                  "volatility", "delta", "last_trade_ms"]),
+                  "volatility", "delta", "last_trade_ms", "root", "deliverable"]),
     )
 
     try:
@@ -278,10 +293,13 @@ def fetch_option_chain_schwab(client, ticker: str, exp_str: str):
                         # Epoch-ms of the last print; 0 when Schwab omits it.
                         # Kept for the pre-confirm "Last @ time" annotation.
                         "last_trade_ms": int(opt.get("tradeTimeInLong", 0) or 0),
+                        "root": (opt.get("symbol") or "").split()[0]
+                                if opt.get("symbol") else "",
+                        "deliverable": _deliverable_units(opt),
                     })
         return pd.DataFrame(rows) if rows else pd.DataFrame(
             columns=["strike", "bid", "ask", "lastPrice", "volume", "openInterest",
-                  "volatility", "delta", "last_trade_ms"])
+                  "volatility", "delta", "last_trade_ms", "root", "deliverable"])
 
     return SimpleNamespace(
         calls=_parse_side(data.get("callExpDateMap", {})),

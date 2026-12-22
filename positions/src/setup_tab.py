@@ -119,11 +119,12 @@ DURING PUBLISHING (the day of, and the first 24 hours)
 import re
 import sys
 import traceback
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import config
 import sheets
+from closed_cache import ClosedCache, fingerprint
 from stocks_shared.analysis import (
     build_cash_flows,
     compute_avg_held_anchor,
@@ -141,9 +142,48 @@ from layout import (TXN_ROW, build_open_sections, build_closed_sections,
 # ── Yahoo Finance ─────────────────────────────────────────────────────────────
 from stocks_shared.yahoo import (
     fetch_live_price as fetch_yahoo_price,
-    fetch_option_market_value,
     fetch_history,
 )
+from stocks_shared.option_value import option_market_value
+from stocks_shared.corporate_actions import (
+    resolve_merger_values,
+    yahoo_close_on,
+)
+import schwab_quotes
+
+# Shown on the sheet beside a value that did not come from a live quote.
+_EST = " (est.)"
+
+
+def _price_open_options(ticker, positions, opt_type, spot):
+    """Fill each position's market_value / mv_source; return the total.
+
+    None when nothing could be priced. Sources other than Yahoo are
+    reported, since a Schwab quote or an estimate is worth knowing about.
+    """
+    priced = False
+    total = 0.0
+    for pos in positions:
+        mv, source = option_market_value(
+            ticker, opt_type, pos["expiration"], pos["strike"],
+            pos["contracts"], spot=spot, get_schwab=schwab_quotes.client,
+            root=pos.get("root"), deliverable=pos.get("deliverable", 100))
+        pos["market_value"] = mv
+        pos["mv_source"] = source
+        if mv is None:
+            print(f"  WARNING: no market value for {pos['symbol']} - Yahoo has no "
+                  f"quote; {schwab_quotes.status() or 'Schwab not tried'}; "
+                  f"no estimate possible.")
+            continue
+        if source != "yahoo":
+            how = ("Schwab quote" if source == "schwab"
+                   else "Black-Scholes estimate")
+            note = "" if source == "schwab" else f" ({schwab_quotes.status()})"
+            print(f"  {pos['symbol']}: Yahoo has no quote — using {how} "
+                  f"{mv:,.2f}{note}")
+        priced = True
+        total += mv
+    return round(total, 2) if priced else None
 
 
 # ── Format-request builder ───────────────────────────────────────────────────
@@ -247,7 +287,8 @@ def build_fmt_requests(sheet_id, status: str, p: int, i: int, txn_row: int,
         sheets.green_if_positive(sheet_id, i0 + 1, 4, i0 + 6, 5),  # P&L breakdown
         sheets.green_if_positive(sheet_id, i0 + 1, 1, i0 + 2, 2),  # Dividends
         sheets.green_if_positive(sheet_id, i0 + 3, 1, i0 + 6, 2),  # Net premiums + Total Income
-        sheets.green_if_positive(sheet_id, i0 + 1, 7, i0 + 5, 8),  # Currency returns
+        sheets.red_text(sheet_id, i0 + 1, 7, i0 + 2, 8),           # Gross Stock Purchases (cash out)
+        sheets.green_if_positive(sheet_id, i0 + 2, 7, i0 + 5, 8),  # Currency returns
         sheets.green_if_positive(sheet_id, i0 + 5, 7, i0 + 7, 8),  # Ann Yields
     ]
 
@@ -432,26 +473,19 @@ def process_ticker(ticker, transactions, brokerage, service,
     # calls/puts becomes current_call_value / current_put_value for
     # the Calls/Puts Market Value cells in CURRENT VALUES.
     if open_calls:
-        for pos in open_calls:
-            mv = fetch_option_market_value(
-                ticker, "Call", pos["expiration"], pos["strike"], pos["contracts"])
-            pos["market_value"] = round(mv, 2) if mv is not None else None
-        if current_call_value is None:
-            total = sum(p["market_value"] or 0.0 for p in open_calls)
-            if total != 0:
-                current_call_value = round(total, 2)
-                print(f"  Fetched call market value from Yahoo: {current_call_value}")
+        total = _price_open_options(ticker, open_calls, "Call", current_price)
+        if current_call_value is None and total is not None:
+            current_call_value = total
+            print(f"  Call market value: {current_call_value}")
 
     if open_puts:
-        for pos in open_puts:
-            mv = fetch_option_market_value(
-                ticker, "Put", pos["expiration"], pos["strike"], pos["contracts"])
-            pos["market_value"] = round(mv, 2) if mv is not None else None
-        if current_put_value is None:
-            total = sum(p["market_value"] or 0.0 for p in open_puts)
-            if total != 0:
-                current_put_value = round(total, 2)
-                print(f"  Fetched put market value from Yahoo: {current_put_value}")
+        total = _price_open_options(ticker, open_puts, "Put", current_price)
+        if current_put_value is None and total is not None:
+            current_put_value = total
+            print(f"  Put market value: {current_put_value}")
+
+    calls_est = any(p.get("mv_source") == "estimate" for p in open_calls)
+    puts_est = any(p.get("mv_source") == "estimate" for p in open_puts)
 
     print(f"  Price: {current_price}  Call MV: {current_call_value}  Put MV: {current_put_value}")
     print(f"  Open positions: {len(open_positions)}")
@@ -540,9 +574,11 @@ def process_ticker(ticker, transactions, brokerage, service,
     sheets.write_range(service, tab_name, "B5",
                        [[current_price if current_price is not None else ""]])
     if status != "Closed":
-        sheets.write_range(service, tab_name, "B7:B8", [
-            [current_call_value if current_call_value is not None else ""],
-            [current_put_value if current_put_value is not None else ""],
+        sheets.write_range(service, tab_name, "A7:B8", [
+            ["Calls Market Value" + (_EST if calls_est else ""),
+             current_call_value if current_call_value is not None else ""],
+            ["Puts Market Value" + (_EST if puts_est else ""),
+             current_put_value if current_put_value is not None else ""],
         ])
 
     print(f"  Writing {len(transactions)} transactions...")
@@ -623,7 +659,9 @@ def process_ticker(ticker, transactions, brokerage, service,
     if issues:
         sheets.write_range(service, tab_name, "K1", [["Data issues: " + "; ".join(issues)]])
     sheets.write_range(service, tab_name, "K4", [[adj_text]])
-    sheets.write_range(service, tab_name, "K5", [[yellow_legend_text]])
+    sheets.write_range(service, tab_name, "K5", [[
+        frozen_price_note(date.today()) if status == "Closed"
+        else yellow_legend_text]])
     if show_calls and status != "Closed" and open_calls:
         sheets.write_range(service, tab_name, "K17", [[tv_call_text]])
     if show_puts and open_puts:
@@ -710,12 +748,26 @@ def process_ticker(ticker, transactions, brokerage, service,
         sheet_id, status, p, i, txn_row, show_calls, show_puts,
         n_calls=len(open_calls), n_puts=len(open_puts),
     )
+    if status == "Closed":
+        # Last, so nothing above overrides the emphasis.
+        fmt_requests.append(sheets.frozen_note_fmt(sheet_id, 4, 10))   # K5
     sheets.apply_fmt(service, sheet_id, fmt_requests)
 
     print("  Updating Summary...")
     sheets._write_summary_row(service, tab_name, status, issues,
                                show_calls=show_calls, show_puts=show_puts)
     print(f"  Done: '{tab_name}'")
+    return show_calls, show_puts
+
+
+def frozen_price_note(built: date) -> str:
+    """K5 on a closed tab, in place of the 'yellow cells are live' legend."""
+    return (
+        f"⚠ PRICE FROZEN as of {built:%Y-%m-%d} — this position is closed, so "
+        "later runs keep this tab as-is and do NOT re-fetch the stock price "
+        "from Yahoo (saves run time). The tab is rebuilt automatically if this "
+        "ticker's transactions change; run with --rebuild to refresh it now."
+    )
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -729,7 +781,28 @@ def _load_parser(brokerage: str):
         sys.exit(1)
 
 
-def _run_account(acct, csv_path: str, service):
+def plan_skips(ticker_transactions, brokerage, cache, existing_tabs, rebuild):
+    """Which tickers keep their tab untouched this run.
+
+    Returns ({ticker: (status, issues, fingerprint)}, {ticker: cache entry})
+    — the first for every ticker, the second only for those skipped.
+    Status is computed here (it is local and cheap) because only a
+    still-Closed ticker may be skipped.
+    """
+    info, skips = {}, {}
+    for ticker, txns in ticker_transactions.items():
+        status, issues = compute_status(txns, detect_open_positions(txns))
+        fp = fingerprint(brokerage, txns)
+        info[ticker] = (status, issues, fp)
+        if rebuild or status != "Closed":
+            continue
+        entry = cache.reusable(ticker, fp, existing_tabs)
+        if entry:
+            skips[ticker] = entry
+    return info, skips
+
+
+def _run_account(acct, csv_path: str, service, rebuild: bool = False):
     start_time = datetime.now()
     parse_all_transactions = _load_parser(acct.brokerage)
 
@@ -737,25 +810,59 @@ def _run_account(acct, csv_path: str, service):
 
     print(f"Parsing {csv_path}...")
     ticker_transactions, other_rows = parse_all_transactions(csv_path)
+    # Stock-for-stock mergers cross at market value on the merger date,
+    # which the parser leaves for here (it makes no network calls).
+    for problem in resolve_merger_values(ticker_transactions, yahoo_close_on):
+        print(f"  WARNING: {problem}")
     tickers = sorted(ticker_transactions.keys())
     print(f"Found {len(tickers)} ticker(s): {', '.join(tickers)}")
 
+    cache = ClosedCache(acct.sheet_id)
+    info, skips = plan_skips(ticker_transactions, acct.brokerage, cache,
+                             set(sheets.list_tabs(service)), rebuild)
+    if rebuild:
+        print("--rebuild: rebuilding every tab, closed ones included.")
+    elif skips:
+        print(f"{len(skips)} closed ticker(s) unchanged since their tab was "
+              f"built — keeping those tabs as-is.")
+
     print("Clearing existing tabs...")
-    sheets.clear_all_tabs(service)
+    sheets.clear_all_tabs(service, keep=skips)
     print("Creating summary tabs...")
-    for stab in ["Summary-Open", "Summary-Closed", "Summary-Inconsistent"]:
+    for stab in sheets.SUMMARY_TABS:
         sheets._ensure_summary_tab(service, stab)
 
     for ticker in tickers:
+        status, issues, fp = info[ticker]
+        entry = skips.get(ticker)
+        if entry:
+            print(f"\n  {ticker}: skipped (closed, unchanged since "
+                  f"{entry['built']}) — summary row only.")
+            sheets._write_summary_row(service, ticker, "Closed", issues,
+                                      show_calls=entry["show_calls"],
+                                      show_puts=entry["show_puts"],
+                                      defer=True)
+            continue
         print(f"\n  Processing {ticker}...")
-        process_ticker(ticker, ticker_transactions[ticker], acct.brokerage, service)
+        shown = process_ticker(ticker, ticker_transactions[ticker],
+                               acct.brokerage, service)
+        if status == "Closed" and shown is not None:
+            cache.record(ticker, fp, *shown, built=date.today().isoformat())
+            # Saved per ticker, not once at the end: if the run dies part
+            # way (a dropped connection), the rerun skips what was built.
+            cache.save()
+        else:
+            cache.forget(ticker)
+    sheets.flush_summary_rows(service)
+    cache.prune(tickers)
+    cache.save()
 
     if other_rows:
         print(f"\nWriting Other Transactions tab ({len(other_rows)} rows)...")
         sheets.write_other_transactions_tab(service, other_rows)
 
     sheets.delete_placeholder(service)
-    sheets.reorder_summary_tabs_first(service)
+    sheets.arrange_tabs(service, {t: info[t][0] for t in tickers})
     print("\nWriting Summary totals...")
     labels_row = sheets.write_summary_totals(service, "Summary-Open")
     sheets.write_summary_totals(service, "Summary-Closed")
@@ -789,6 +896,10 @@ def main():
                              "the Yahoo price cache is shared, as a full run is.")
     parser.add_argument("--list-accounts", action="store_true",
                         help="Print the configured account names and exit.")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="Rebuild every tab. By default a closed ticker "
+                             "whose transactions haven't changed keeps its "
+                             "existing tab (and frozen price).")
     args = parser.parse_args()
 
     if args.list_accounts:
@@ -830,7 +941,7 @@ def main():
                 continue
 
             _log(f"Processing: {acct.brokerage} | CSV: {csv_path}")
-            _run_account(acct, csv_path, service)
+            _run_account(acct, csv_path, service, rebuild=args.rebuild)
             _log(f"Done: {acct.brokerage} / {acct.sheet_id}")
 
         _log("=== Run completed successfully ===")

@@ -13,9 +13,11 @@ Merrill option symbol format: TICKER#MONTH_CODE DAY2 YEAR2 SIZE_CODE STRIKE6
   Size code E → strike = value / 100000 (strike < 10, e.g. after special-dividend adjustment)
 """
 
+import io
 import re
 import csv
 from collections import defaultdict
+from datetime import date, datetime, timedelta
 
 _MERRILL_OPT_RE = re.compile(r"^([A-Z0-9]+)#([A-Z])(\d{2})(\d{2})([CDE])(\d+)$")
 _CALL_MONTH = dict(zip("ABCDEFGHIJKL", range(1, 13)))
@@ -81,6 +83,12 @@ def _parse_option_symbol(sym):
     return ticker, expiration, strike, opt_type, schwab_symbol
 
 
+def _is_pending_stock_trade(desc):
+    """'Buy UBER ...' / 'Sell UBER ...' — a not-yet-settled stock trade."""
+    return (desc.startswith(("Buy ", "Sell "))
+            and "CALL" not in desc and "PUT" not in desc)
+
+
 def _map_action(desc, signed_qty):
     """Return internal action name from description text and raw signed quantity."""
     if desc.startswith("Option Sale"):
@@ -97,6 +105,9 @@ def _map_action(desc, signed_qty):
         return "Buy to Close" if signed_qty >= 0 else "Buy to Open"
     if desc.startswith("Sell ") and ("CALL" in desc or "PUT" in desc):
         return "Sell to Open" if signed_qty <= 0 else "Sell to Close"
+    # Pending stock trades in the settlement-date export: "Buy UBER ...".
+    if _is_pending_stock_trade(desc):
+        return "Buy" if desc.startswith("Buy ") else "Sell"
     if desc.startswith("Purchase"):
         return "Buy"
     if desc.startswith("Sale"):      # covers "Sale" and "Sale-Option Assigned"
@@ -193,8 +204,12 @@ def _resolve_orphaned_closes(transactions, rows):
 
     remap = {}
     synth = []
+    used = set()     # id() of raw rows already synthesized for some close
 
-    for close_sym in orphaned:
+    # Sorted: a raw row can match more than one orphan (its description
+    # names no expiration), so which orphan claims it must not depend on
+    # set iteration order.
+    for close_sym in sorted(orphaned):
         m = _SYM_RE.match(close_sym)
         if not m:
             continue
@@ -215,8 +230,18 @@ def _resolve_orphaned_closes(transactions, rows):
             remap[close_sym] = candidates[0]
             continue
 
-        # Case 2: bare-ticker option row that was skipped during parsing
+        # Case 2: bare-ticker option row that was skipped during parsing.
+        # As many matching rows are synthesized as the close needs, not
+        # just the first: each is a real transaction, and stopping at one
+        # made the output depend on how many copies a file held — which the merge engine's
+        # verification (it parses rows alongside each other) reads as an
+        # invented transaction. Synthesis stops once the close's deficit is
+        # covered, and a row claimed by one contract is not reused for
+        # another.
+        deficit = -net[close_sym]
         for raw in rows:
+            if id(raw) in used:
+                continue
             desc = raw.get("Description", "").strip()
             sym  = raw.get("Symbol/ CUSIP", "").strip()
             if "#" in sym or not desc.startswith("Option"):
@@ -245,7 +270,10 @@ def _resolve_orphaned_closes(transactions, rows):
                     "" if amount is None else amount,
                     "",
                 ])
-            break
+                used.add(id(raw))
+                deficit -= abs(signed_qty) or 1
+                if deficit <= 0:
+                    break
 
     if not remap and not synth:
         return transactions
@@ -340,24 +368,191 @@ def _parse_rows_to_transactions(rows):
     return transactions
 
 
+# ── Settlement-date layout ────────────────────────────────────────────────
+#
+# Merrill's current export (seen from Oct 2026) differs from the classic one
+# the rest of this module was written against: a two-line preamble
+# ("Exported on: ...", "Selected account(s): ..."), no Trade Date or Account
+# column, "--" for empty Quantity/Price, a leading "+" on credits, and a
+# "Total ..." footer row. read_settlement_layout() rewrites it into the
+# classic columns so the parser and the merge engine each handle one shape.
+
+SETTLEMENT_LAYOUT_DATE_COL = "Settlement date"
+
+CLASSIC_HEADER = ["Trade Date", "Settlement Date", "Account", "Description",
+                  "Type", "Symbol/ CUSIP", "Quantity", "Price", "Amount", " "]
+
+_DATE_ONLY_RE = re.compile(r"^\d{2}/\d{2}/\d{4}$")
+_PENDING_RE   = re.compile(r"^Pending\s+(\d{2}/\d{2}/\d{4})$", re.IGNORECASE)
+_ACCOUNT_RE   = re.compile(r"Selected account\(s\):\s*(.+?)\s*$")
+
+# US equities moved from T+2 to T+1 settlement for trades on this date;
+# listed options were already T+1.
+_T1_EQUITY_START = date(2024, 5, 28)
+
+
+def _nth_weekday(year, month, weekday, n):
+    d = date(year, month, 1)
+    d += timedelta(days=(weekday - d.weekday()) % 7)
+    return d + timedelta(weeks=n - 1)
+
+
+def _last_weekday(year, month, weekday):
+    d = date(year, month + 1, 1) - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _easter(year):
+    """Gregorian Easter Sunday (anonymous algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = (h + l - 7 * m + 114) % 31 + 1
+    return date(year, month, day)
+
+
+def _observed(d):
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def _nyse_holidays(year):
+    """Regular NYSE full-day closures. One-off closures are not modelled."""
+    hols = {
+        _nth_weekday(year, 1, 0, 3),               # MLK Day
+        _nth_weekday(year, 2, 0, 3),               # Presidents Day
+        _easter(year) - timedelta(days=2),         # Good Friday
+        _last_weekday(year, 5, 0),                 # Memorial Day
+        _observed(date(year, 7, 4)),
+        _nth_weekday(year, 9, 0, 1),               # Labor Day
+        _nth_weekday(year, 11, 3, 4),              # Thanksgiving
+        _observed(date(year, 12, 25)),
+    }
+    # NYSE does not close the Friday before a Saturday New Year's Day.
+    if date(year, 1, 1).weekday() != 5:
+        hols.add(_observed(date(year, 1, 1)))
+    if year >= 2022:
+        hols.add(_observed(date(year, 6, 19)))     # Juneteenth
+    return hols
+
+
+def _trading_days_before(d, n):
+    while n:
+        d -= timedelta(days=1)
+        if d.weekday() < 5 and d not in _nyse_holidays(d.year):
+            n -= 1
+    return d
+
+
+def _infer_trade_date(settle, desc):
+    """Trade date for a row that only carries its settlement date.
+
+    The classic export's Trade Date sits one trading day before settlement
+    for buys and sells (two for equities before T+1), and on the same day
+    for everything else — expirations, assignments, dividends, fees.
+    """
+    is_trade = (desc.startswith(("Option Purchase", "Option Sale",
+                                 "Purchase", "Sale ", "Buy ", "Sell "))
+                and not desc.startswith("Sale-Option"))
+    if not is_trade:
+        return settle
+    d = datetime.strptime(settle, "%m/%d/%Y").date()
+    is_option = desc.startswith(("Option", "Buy ", "Sell "))
+    lag = 1 if is_option or d > _T1_EQUITY_START else 2
+    return _trading_days_before(d, lag).strftime("%m/%d/%Y")
+
+
+def _blank_dashes(s):
+    return "" if s.strip() in ("--", "-") else s.strip()
+
+
+def read_settlement_layout(text):
+    """Rows of a settlement-date-layout export, rewritten into CLASSIC_HEADER.
+
+    Returns (CLASSIC_HEADER, rows), or None when `text` is not that layout.
+    Trade Date is inferred from settlement (see _infer_trade_date); the
+    footer and preamble are dropped.
+    """
+    all_rows = list(csv.reader(io.StringIO(text)))
+    hdr_i = next((i for i, r in enumerate(all_rows)
+                  if r and r[0].strip() == SETTLEMENT_LAYOUT_DATE_COL), None)
+    if hdr_i is None:
+        return None
+    header = [h.strip() for h in all_rows[hdr_i]]
+
+    account = ""
+    for r in all_rows[:hdr_i]:
+        m = _ACCOUNT_RE.search(r[0]) if r else None
+        if m:
+            account = m.group(1)
+
+    out = []
+    for r in all_rows[hdr_i + 1:]:
+        if len(r) != len(header):
+            continue
+        row = dict(zip(header, (v.strip() for v in r)))
+        settle = row.get(SETTLEMENT_LAYOUT_DATE_COL, "")
+        # Unsettled rows read "Pending 12/07/2026"; written back in the
+        # classic spelling ("12/07/2026 Pending") so the merge engine's
+        # pending-supersede logic sees them the same way.
+        m = _PENDING_RE.match(settle)
+        if m:
+            settle_date, settle = m.group(1), f"{m.group(1)} Pending"
+        elif _DATE_ONLY_RE.match(settle):
+            settle_date = settle
+        else:
+            continue                                  # "Total ..." footer
+        desc = row.get("Description", "")
+        out.append([
+            _infer_trade_date(settle_date, desc),
+            settle,
+            row.get("Account", account),
+            desc,
+            row.get("Type", ""),
+            row.get("Symbol/ CUSIP", ""),
+            _blank_dashes(row.get("Quantity", "")),
+            _blank_dashes(row.get("Price", "")),
+            _blank_dashes(row.get("Amount", "")).lstrip("+"),
+            "",
+        ])
+    return list(CLASSIC_HEADER), out
+
+
 def parse_all_transactions(filepath):
-    """Parse a Merrill Edge all-transactions CSV.
+    """Parse a Merrill Edge all-transactions CSV, in either export layout.
 
     Returns (ticker_transactions, other_rows):
     - ticker_transactions: dict {ticker: [transaction rows]}
     - other_rows: list of raw row dicts that don't belong to any position
     """
-    raw_rows = []
     with open(filepath, newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            cleaned = {
-                k.strip(): (v or "").strip()
-                for k, v in row.items()
-                if k and k.strip()
-            }
-            if any(cleaned.values()):
-                raw_rows.append(cleaned)
+        text = f.read()
+
+    converted = read_settlement_layout(text)
+    if converted is not None:
+        header, rows = converted
+        records = (dict(zip(header, r)) for r in rows)
+    else:
+        records = csv.DictReader(io.StringIO(text))
+
+    raw_rows = []
+    for row in records:
+        cleaned = {
+            k.strip(): (v or "").strip()
+            for k, v in row.items()
+            if k and k.strip()
+        }
+        if any(cleaned.values()):
+            raw_rows.append(cleaned)
 
     # Pass 1: collect tickers that have real stock / option positions
     position_tickers = set()
@@ -370,7 +565,8 @@ def parse_all_transactions(filepath):
             parsed = _parse_option_symbol(sym)
             if parsed:
                 position_tickers.add(parsed[0])
-        elif any(desc.startswith(a) for a in _STOCK_ACTIONS) and _TICKER_RE.match(sym):
+        elif ((any(desc.startswith(a) for a in _STOCK_ACTIONS)
+               or _is_pending_stock_trade(desc)) and _TICKER_RE.match(sym)):
             position_tickers.add(sym)
 
     # Pass 2: assign rows to tickers or other_rows
@@ -391,7 +587,9 @@ def parse_all_transactions(filepath):
                 ticker_raw[parsed[0]].append(row)
             else:
                 other_rows.append(row)
-        elif any(desc.startswith(a) for a in _STOCK_ACTIONS) and sym and _TICKER_RE.match(sym):
+        elif ((any(desc.startswith(a) for a in _STOCK_ACTIONS)
+               or _is_pending_stock_trade(desc))
+              and sym and _TICKER_RE.match(sym)):
             ticker_raw[sym].append(row)
         elif desc.startswith("Option") and sym and _TICKER_RE.match(sym):
             # Bare-ticker option row (no # symbol) — route so _resolve_orphaned_closes can use it

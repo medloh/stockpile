@@ -3,6 +3,7 @@ Tests for pure-logic functions in setup_tab.py.
 Run with: pytest test_setup_tab.py -v
 """
 
+import datetime
 import pytest
 from stocks_shared.parsers.schwab import parse_dollar, parse_date
 from layout import date_to_formula, shorten_symbol
@@ -323,7 +324,8 @@ class TestComputeStatus:
         ]
         open_pos = [{"symbol": sym, "contracts": 1, "premium": 300,
                      "type": "Call", "strike": "100.00", "expiration": "01/16/2026"}]
-        status, issues = compute_status(txns, open_pos)
+        status, issues = compute_status(txns, open_pos,
+                                        today=datetime.date(2025, 6, 1))
         assert status == "Consistent"
 
 

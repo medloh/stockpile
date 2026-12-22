@@ -4,6 +4,8 @@ import re
 from datetime import date, timedelta
 from collections import defaultdict
 
+from stocks_shared.corporate_actions import deliverable as _deliverable
+
 
 def _norm_opt_symbol(symbol):
     """Strip adjustment-digit suffix from option ticker so adjusted symbols match originals.
@@ -13,13 +15,20 @@ def _norm_opt_symbol(symbol):
 
 
 def detect_open_positions(transactions):
-    """Return list of currently open short option positions (net contracts > 0)."""
+    """Return list of currently open short option positions (net contracts > 0).
+
+    Each carries ``root`` — the contract's own ticker, which for a
+    merger-adjusted contract is the digit-suffixed one (``DVN1``) — and
+    ``deliverable``, the shares one contract covers (100, or 70 for DVN1;
+    see stocks_shared.corporate_actions).
+    """
     pos = defaultdict(lambda: {
         "contracts": 0, "premium": 0.0,
         "type": None, "strike": None, "expiration": None, "open_date": None,
+        "root": None, "deliverable": 100.0,
     })
     for row in transactions:
-        date_str, action, opt_type, symbol, strike, expiration, qty, _, _, amount, _ = row
+        date_str, action, opt_type, symbol, strike, expiration, qty, _, _, amount, note = row
         if opt_type == "Stock" or qty == "":
             continue
         key = _norm_opt_symbol(symbol)
@@ -27,6 +36,8 @@ def detect_open_positions(transactions):
         p["type"] = opt_type
         p["strike"] = strike
         p["expiration"] = expiration
+        p["root"] = symbol.split()[0]
+        p["deliverable"] = _deliverable(note)
         amt = float(amount) if amount != "" else 0.0
         q = int(qty)
         if action in ("Sell to Open", "Buy to Open"):
@@ -151,6 +162,7 @@ def get_last_option(transactions, option_type):
     expiration = last[5]
     contracts  = int(last[6])
     premium    = round(float(last[9]), 2) if last[9] != "" else 0.0
+    units      = _deliverable(last[10])
 
     _CLOSE_ACTIONS = {"Buy to Close", "Sell to Close", "Expired", "Assigned",
                       "Exercised"}
@@ -211,6 +223,7 @@ def get_last_option(transactions, option_type):
         "close_date":    close_date,
         "days_open":     days_open,
         "contracts":     contracts,
+        "deliverable":   units,
         "premium":       premium,
         "disposition":   disposition,
         "itm_at_close":  itm_at_close,
@@ -334,14 +347,31 @@ def compute_closed_avg_days(transactions):
     return round(total_share_days / total_shares)
 
 
-def compute_status(transactions, open_positions):
+#: Days after expiration before an option still showing open counts as a
+#: data issue. Brokers book the expiration a business day or more later
+#: (Schwab: "12/21/2026 as of 12/18/2026"), so a run just after expiry
+#: often predates it; until then it is only a warning.
+EXPIRED_GRACE_DAYS = 7
+
+
+def compute_status(transactions, open_positions, today=None):
     """Return (status, issues) where status is 'Closed', 'Consistent', or 'Inconsistent'.
 
     Checks:
     - Share count never goes negative in transaction history
     - Option contract counts never go negative for any symbol
+    - No option is still open more than EXPIRED_GRACE_DAYS after it expired:
+      its expiration or assignment is missing from the history, so the
+      position can't be right (and is usually long gone)
     """
     issues = []
+    cutoff = (today or date.today()) - timedelta(days=EXPIRED_GRACE_DAYS)
+    for pos in open_positions:
+        exp = _flow_date(pos.get("expiration") or "")
+        if exp and exp < cutoff:
+            issues.append(f"{pos['symbol']} still open after it expired "
+                          f"{pos['expiration']} - missing Expired or Assigned "
+                          f"transaction")
 
     if any(row[1] == "Transfer In" for row in transactions):
         issues.append("position includes a broker transfer — locate original buy transactions to resolve")

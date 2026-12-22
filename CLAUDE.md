@@ -15,7 +15,12 @@ uv run positions/run_tracker.py --brokerage schwab
 uv run positions/run_tracker.py --csv input/OTHER.csv
 uv run positions/run_tracker.py --list-accounts
 uv run positions/run_tracker.py --accounts fidelity_522 schwab556
+uv run positions/run_tracker.py --rebuild
 ```
+
+A closed ticker whose transactions haven't changed keeps its existing
+tab (price frozen, noted on the tab) instead of being rebuilt;
+`--rebuild` rebuilds everything. Details in `positions/CLAUDE.md`.
 
 Reads `positions/config.toml` (account sheet IDs + CSV paths).
 Credentials at `~/.config/google-sheets-oauth.json`. First run opens
@@ -38,7 +43,11 @@ Opens at `http://localhost:8502`, three panels over the same
 - **Run Sheets** — tick accounts by name and run the tracker over them,
   with its output streaming into the page. Shells out to
   `run_tracker.py --accounts ...`; it does not import the tracker. This
-  is the default panel.
+  is the default panel. Each row shows **Latest txn** — the newest
+  transaction date in the account's CSV, i.e. where the next export
+  should start — beside **Updated**, which is only the file's mtime.
+  A **🔁 Rebuild all tabs** checkbox above the rows adds `--rebuild` to
+  whichever run starts next, so unchanged closed tabs are rebuilt too.
 - **Merge Transactions** — finds brokerage exports sitting in `input/`
   that no account points at (top level only, so `input/one_off/` is
   ignored), routes each to its account by format + ticker overlap, and
@@ -70,8 +79,15 @@ its own. It matches rows on per-brokerage **identity columns** rather
 than byte equality, because a re-export can repeat a transaction with a
 changed volatile column — Fidelity writes `Cash Balance = Processing`
 until a trade settles — and on a match the incoming row wins. Rows found
-only in the existing file are always kept: several of these CSVs carry
-hand-backfilled history no export contains. Output dialect follows the
+only in the existing file are kept: several of these CSVs carry
+hand-backfilled history no export contains. The one exception is a
+Merrill **pending** row (`07/14/2026 Pending`) whose date the export
+covers — it comes back settled with different wording and often a cent's
+difference in price, so it is dropped as superseded rather than left to
+book the trade twice; the preview lists these. Merrill's newer
+settlement-date export (preamble, no Trade Date column) is rewritten into
+the classic layout on read, with Trade Date inferred as the prior NYSE
+trading day for buys and sells. Output dialect follows the
 source file, but byte-level fidelity is not the guarantee — instead
 every merge re-parses its own output with the brokerage's real parser
 and refuses to write unless the transactions are exactly the union of

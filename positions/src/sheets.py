@@ -16,6 +16,8 @@ def configure(spreadsheet_id: str, creds_path: Path, token_path: Path) -> None:
     SPREADSHEET_ID = spreadsheet_id
     CREDS_PATH = creds_path
     TOKEN_PATH = token_path
+    _SUMMARY_ROWS.clear()
+    _PENDING_SUMMARY.clear()
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -47,12 +49,31 @@ def get_service():
                 creds = _run_flow()
         else:
             creds = _run_flow()
+    global _CREDS
+    _CREDS = creds
     return build("sheets", "v4", credentials=creds)
+
+
+_CREDS = None
+
+
+def _fresh_http():
+    """A new authorized transport with an empty connection pool, or None."""
+    if _CREDS is None:
+        return None
+    import httplib2
+    from google_auth_httplib2 import AuthorizedHttp
+    return AuthorizedHttp(_CREDS, http=httplib2.Http())
 
 
 # ── Core API helpers ──────────────────────────────────────────────────────────
 
-def _execute_with_retry(request, max_retries=5):
+#: Backoff between attempts: 10, 20, 40, then 60s — about five minutes in
+#: all, enough to ride out a Wi-Fi drop or VPN reconnect mid-run.
+_MAX_DELAY = 60
+
+
+def _execute_with_retry(request, max_retries=8):
     import socket
     delay = 10
     for attempt in range(max_retries):
@@ -64,15 +85,24 @@ def _execute_with_retry(request, max_retries=5):
                                           TimeoutError, socket.error))
             if (is_rate_limit or is_transient) and attempt < max_retries - 1:
                 reason = "Rate limited" if is_rate_limit else "Connection error"
-                print(f"  {reason}, retrying in {delay}s... ({e})")
+                print(f"  {reason}, retrying in {delay}s "
+                      f"(attempt {attempt + 2} of {max_retries})... ({e})")
                 time.sleep(delay)
-                delay *= 2
+                delay = min(delay * 2, _MAX_DELAY)
+                # A reset can leave the pooled socket unusable, and the
+                # request object would retry on that same socket every
+                # time. Start each retry on a fresh connection instead.
+                if is_transient:
+                    fresh = _fresh_http()
+                    if fresh is not None:
+                        request.http = fresh
             else:
                 raise
 
 
 def get_sheet_id(service, tab_name):
-    meta = service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    meta = _execute_with_retry(
+        service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID))
     for s in meta["sheets"]:
         if s["properties"]["title"] == tab_name:
             return s["properties"]["sheetId"]
@@ -260,18 +290,26 @@ def status_cell_fmt(sheet_id, status):
 
 # ── Tab management ────────────────────────────────────────────────────────────
 
-def clear_all_tabs(service):
-    """Delete every tab in the spreadsheet, leaving only a temp placeholder."""
-    meta = service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
-    by_title = {s["properties"]["title"]: s["properties"]["sheetId"]
-                for s in meta["sheets"]}
+def list_tabs(service) -> dict:
+    """{tab title: sheetId} for every tab in the spreadsheet."""
+    meta = _execute_with_retry(service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID))
+    return {s["properties"]["title"]: s["properties"]["sheetId"]
+            for s in meta["sheets"]}
+
+
+def clear_all_tabs(service, keep=()):
+    """Delete every tab except those titled in `keep`, plus a temp placeholder.
+
+    The placeholder exists because a spreadsheet must always have one tab;
+    it is only needed when nothing is kept, but is harmless otherwise.
+    """
+    by_title = list_tabs(service)
+    keep = set(keep) | {"__init__"}
 
     requests = []
     if "__init__" not in by_title:
         requests.append({"addSheet": {"properties": {"title": "__init__"}}})
-        ids_to_delete = list(by_title.values())
-    else:
-        ids_to_delete = [sid for t, sid in by_title.items() if t != "__init__"]
+    ids_to_delete = [sid for t, sid in by_title.items() if t not in keep]
 
     for sid in ids_to_delete:
         requests.append({"deleteSheet": {"sheetId": sid}})
@@ -280,7 +318,9 @@ def clear_all_tabs(service):
         _execute_with_retry(service.spreadsheets().batchUpdate(
             spreadsheetId=SPREADSHEET_ID, body={"requests": requests}
         ))
-    print(f"  Cleared {len(ids_to_delete)} existing tab(s).")
+    kept = len(set(by_title) & keep - {"__init__"})
+    print(f"  Cleared {len(ids_to_delete)} existing tab(s)"
+          + (f", kept {kept} unchanged closed tab(s)." if kept else "."))
 
 
 def delete_placeholder(service):
@@ -292,18 +332,76 @@ def delete_placeholder(service):
         ))
 
 
-def reorder_summary_tabs_first(service):
-    for target_idx, tab_name in enumerate(["Summary-Open", "Summary-Closed", "Summary-Inconsistent"]):
-        sid = get_sheet_id(service, tab_name)
-        if sid is None:
-            continue
+SUMMARY_TABS = ["Summary-Open", "Summary-Closed", "Summary-Inconsistent"]
+
+
+#: Ticker tabs are grouped in this order, what needs attention first.
+_STATUS_ORDER = ["Consistent", "Inconsistent", "Closed"]
+
+
+def tab_order(current_titles, statuses):
+    """Summary tabs, then ticker tabs, then anything else.
+
+    `statuses` is {ticker: status}. Ticker tabs are grouped by status (open,
+    inconsistent, closed) and alphabetical within each group.
+
+    Kept (unchanged closed) tabs sit wherever they were while rebuilt ones
+    are appended, so ticker order is restored explicitly. Tabs that are
+    neither (Other Transactions) keep their relative order at the end.
+    """
+    present = set(current_titles)
+    first = [t for t in SUMMARY_TABS if t in present]
+    middle = sorted((t for t in present if t in statuses),
+                    key=lambda t: (_STATUS_ORDER.index(statuses[t]), t))
+    rest = [t for t in current_titles if t not in set(first) | set(statuses)]
+    return first + middle + rest
+
+
+def arrange_requests(by_title, statuses):
+    """Requests that order every tab and color it by status.
+
+    Each ticker tab gets its status's color, the same one as its status
+    cell, and each summary tab the color of the positions it lists. Sheets
+    colors a bar under the tab's name; the name itself can't be colored.
+    """
+    colors = {stab: _STATUS_COLORS[st] for st, stab in _STATUS_TAB.items()}
+    colors |= {t: _STATUS_COLORS[st] for t, st in statuses.items()}
+    requests = []
+    for idx, t in enumerate(tab_order(list(by_title), statuses)):
+        props, fields = {"sheetId": by_title[t], "index": idx}, "index"
+        if t in colors:
+            props["tabColorStyle"] = {"rgbColor": colors[t]}
+            fields += ",tabColorStyle"
+        requests.append({"updateSheetProperties": {
+            "properties": props, "fields": fields}})
+    return requests
+
+
+def arrange_tabs(service, statuses):
+    """Order and color every tab, in one batchUpdate.
+
+    `statuses` is {ticker: status}. Kept closed tabs are included, so they
+    are colored without being rebuilt.
+    """
+    requests = arrange_requests(list_tabs(service), statuses)
+    if requests:
         _execute_with_retry(service.spreadsheets().batchUpdate(
-            spreadsheetId=SPREADSHEET_ID,
-            body={"requests": [{"updateSheetProperties": {
-                "properties": {"sheetId": sid, "index": target_idx},
-                "fields": "index",
-            }}]}
+            spreadsheetId=SPREADSHEET_ID, body={"requests": requests}
         ))
+
+
+def frozen_note_fmt(sheet_id, row0, col0):
+    """Bold dark-red text — the 'price frozen' note on a closed tab."""
+    return {"repeatCell": {
+        "range": {"sheetId": sheet_id,
+                  "startRowIndex": row0, "endRowIndex": row0 + 1,
+                  "startColumnIndex": col0, "endColumnIndex": col0 + 1},
+        "cell": {"userEnteredFormat": {"textFormat": {
+            "bold": True,
+            "foregroundColor": {"red": 0.75, "green": 0.0, "blue": 0.0},
+        }}},
+        "fields": "userEnteredFormat.textFormat(bold,foregroundColor)",
+    }}
 
 
 # ── Summary tabs ──────────────────────────────────────────────────────────────
@@ -489,10 +587,57 @@ def warning_label(sheet_id, start_row0, end_row0):
     }}
 
 
+#: Column A of each summary tab, as this run has written it. Sheets allows
+#: 60 reads a minute, and skipped closed tickers go by fast enough to
+#: exceed that if every row looks up its own position. configure() resets
+#: it, since each account has its own spreadsheet.
+_SUMMARY_ROWS: dict[str, list[str]] = {}
+
+#: {range: values} queued by `defer=True`, sent by flush_summary_rows().
+_PENDING_SUMMARY: dict[str, list[list]] = {}
+
+
+def _summary_row_num(service, stab, tab_name) -> int:
+    """Row for `tab_name` on a summary tab, claiming the next if it's new."""
+    if stab not in _SUMMARY_ROWS:
+        _ensure_summary_tab(service, stab)
+        col_a = _execute_with_retry(service.spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range=f"{stab}!A:A"
+        )).get("values", [])
+        _SUMMARY_ROWS[stab] = [r[0] for r in col_a if r]
+    rows = _SUMMARY_ROWS[stab]
+    if tab_name not in rows:
+        rows.append(tab_name)
+    return rows.index(tab_name) + 1
+
+
+def flush_summary_rows(service):
+    """Write every deferred summary row in one request."""
+    if not _PENDING_SUMMARY:
+        return
+    _execute_with_retry(service.spreadsheets().values().batchUpdate(
+        spreadsheetId=SPREADSHEET_ID,
+        body={"valueInputOption": "USER_ENTERED",
+              "data": [{"range": rng, "values": vals}
+                       for rng, vals in _PENDING_SUMMARY.items()]},
+    ))
+    _PENDING_SUMMARY.clear()
+
+
 def _write_summary_row(service, tab_name, status, issues,
-                       show_calls=True, show_puts=True):
+                       show_calls=True, show_puts=True, defer=False):
+    """Write a ticker's summary row, or queue it when `defer` is set.
+
+    A deferred row keeps its place in the tab but is only written by
+    flush_summary_rows(), which must run before write_summary_totals().
+    """
     stab = _STATUS_TAB[status]
-    _ensure_summary_tab(service, stab)
+
+    def put(rng, values):
+        if defer:
+            _PENDING_SUMMARY[f"{stab}!{rng}"] = values
+        else:
+            write_range(service, stab, rng, values)
 
     # Mirror layout.py build_sections row logic so cell refs stay valid when
     # call/put sections are absent and the income/returns rows shift upward.
@@ -504,15 +649,11 @@ def _write_summary_row(service, tab_name, status, issues,
     else:
         i = 10
 
-    col_a = service.spreadsheets().values().get(
-        spreadsheetId=SPREADSHEET_ID, range=f"{stab}!A:A"
-    ).execute().get("values", [])
-    existing = [r[0] for r in col_a if r]
-    row_num = existing.index(tab_name) + 1 if tab_name in existing else len(existing) + 1
+    row_num = _summary_row_num(service, stab, tab_name)
 
     if status == "Inconsistent":
-        write_range(service, stab, f"A{row_num}:C{row_num}",
-                    [[tab_name, status, "; ".join(issues)]])
+        put(f"A{row_num}:C{row_num}",
+            [[tab_name, status, "; ".join(issues)]])
     elif status == "Closed":
         # 12-column layout for Summary-Closed
         # E=All Call Results (B15=Covered Call Results), F=All Put Results (B{p+5}=Put Results)
@@ -532,7 +673,7 @@ def _write_summary_row(service, tab_name, status, issues,
             f"=D{row_num}+E{row_num}+F{row_num}+G{row_num}",             # K: Overall P/L
             f"=IFERROR(K{row_num}/J{row_num}*(365/I{row_num}),0)",       # L: Ann Yield
         ]
-        write_range(service, stab, f"A{row_num}:L{row_num}", [new_row])
+        put(f"A{row_num}:L{row_num}", [new_row])
     else:
         new_row = [
             tab_name,
@@ -557,16 +698,16 @@ def _write_summary_row(service, tab_name, status, issues,
             f"='{tab_name}'!H{i+4}",                                     # Q: Close-out Value
             f"=D{row_num}+I{row_num}+N{row_num}+O{row_num}",           # R: Overall P/L
         ]
-        write_range(service, stab, f"A{row_num}:R{row_num}", [new_row])
+        put(f"A{row_num}:R{row_num}", [new_row])
 
 
 def write_summary_totals(service, stab):
     summary_sheet_id = get_sheet_id(service, stab)
     if summary_sheet_id is None:
         return
-    rows = service.spreadsheets().values().get(
+    rows = _execute_with_retry(service.spreadsheets().values().get(
         spreadsheetId=SPREADSHEET_ID, range=f"{stab}!A:A"
-    ).execute().get("values", [])
+    )).get("values", [])
 
     data_rows = [i + 1 for i, r in enumerate(rows)
                  if r and r[0] not in ("", "Underlying Stock", "Position", "TOTALS")]
@@ -675,9 +816,9 @@ def write_summary_totals(service, stab):
     print(f"  Summary totals written to row {totals_row}.")
 
     if stab == "Summary-Open":
-        col_q = service.spreadsheets().values().get(
+        col_q = _execute_with_retry(service.spreadsheets().values().get(
             spreadsheetId=SPREADSHEET_ID, range=f"{stab}!Q3:Q{last_data}"
-        ).execute().get("values", [])
+        )).get("values", [])
         has_slices = any(
             row and row[0] not in ("", "0", "0.0", "$0.00")
             for row in col_q

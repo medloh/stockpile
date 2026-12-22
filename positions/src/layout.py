@@ -210,6 +210,34 @@ def _put_history_rows(T, L, p):
 # for the metrics). Sections stack vertically starting at row 10 for
 # calls, then puts. `base` is the section's first row (the header row).
 
+def _units(pos):
+    """Shares per contract — 100, or e.g. 70 for a merger-adjusted DVN1."""
+    return float((pos or {}).get("deliverable") or 100)
+
+
+def _intrinsic(opt_type, strike, units, cts):
+    """Intrinsic value formula for `cts` contracts (a cell ref or number).
+
+    A contract always settles for strike x 100 in cash; it is the *shares*
+    that change on an adjusted contract (70 DVN instead of 100), so the
+    general form is MAX(0, units*S - 100*K). Standard contracts keep the
+    original formula, unchanged.
+    """
+    if units == 100:
+        if opt_type == "Call":
+            return f"=MAX(0,B5-{strike})*{cts}*100"
+        return f"=MAX(0,{strike}-B5)*{cts}*100"
+    u = f"{units:g}"
+    if opt_type == "Call":
+        return f"=MAX(0,{u}*B5-100*{strike})*{cts}"
+    return f"=MAX(0,100*{strike}-{u}*B5)*{cts}"
+
+
+def _header_units(pos):
+    units = _units(pos)
+    return "" if units == 100 else f" ({units:g} sh/contract)"
+
+
 def _open_call_rows(call):
     strike = call["strike"]
     exp = call["expiration"]
@@ -220,7 +248,7 @@ def _open_call_rows(call):
     od_cell = f"={od_f}" if od_f else ""
     days_open = f"=TODAY()-{od_f}" if od_f else ""
     price_at_open = call.get("price_at_open") or ""
-    header = f"OPEN CALL — ${strike} {_short_exp(exp)}"
+    header = f"OPEN CALL — ${strike} {_short_exp(exp)}{_header_units(call)}"
     return [
         [header, ""],
         ["Strike", strike],
@@ -231,6 +259,12 @@ def _open_call_rows(call):
         ["Days Left", f"=DAYS({df},TODAY())"],
         ["Contracts", cts],
     ]
+
+
+def _cost_to_close_label(pos):
+    """Flags a Black-Scholes estimate (no live quote) — see option_value."""
+    est = pos.get("mv_source") == "estimate"
+    return "Cost to Close (est.)" if est else "Cost to Close"
 
 
 def _open_call_metrics_rows(call, base):
@@ -248,14 +282,14 @@ def _open_call_metrics_rows(call, base):
     return [
         ["OPEN CALL METRICS", ""],
         ["Premium Received", prem],
-        ["Cost to Close", mv],
+        [_cost_to_close_label(call), mv],
         ["Unrealized P&L", f"=H{base+1}+H{base+2}"],
         ["Status", f"=IF(B5>{strike},\"ITM\",\"OTM\")"],
-        ["Intrinsic Value", f"=MAX(0,B5-{strike})*E{base+7}*100"],
+        ["Intrinsic Value", _intrinsic("Call", strike, _units(call), f"E{base+7}")],
         ["Time Value", f"=H{base+2}-H{base+5}"],
         ["** TV Ann Yield",
          f"=IFERROR(MAX(0,-H{base+6})/"
-         f"(-E{base+7}*100*B5+H{base+2})*(365/E{base+6}),0)"],
+         f"(-E{base+7}*{_units(call):g}*B5+H{base+2})*(365/E{base+6}),0)"],
     ]
 
 
@@ -277,7 +311,7 @@ def _open_put_rows(put):
     od_cell = f"={od_f}" if od_f else ""
     days_open = f"=TODAY()-{od_f}" if od_f else ""
     price_at_open = put.get("price_at_open") or ""
-    header = f"OPEN PUT — ${strike} {_short_exp(exp)}"
+    header = f"OPEN PUT — ${strike} {_short_exp(exp)}{_header_units(put)}"
     return [
         [header, ""],
         ["Strike", strike],
@@ -299,10 +333,10 @@ def _open_put_metrics_rows(put, base):
     return [
         ["OPEN PUT METRICS", ""],
         ["Premium Received", prem],
-        ["Cost to Close", mv],
+        [_cost_to_close_label(put), mv],
         ["Unrealized P&L", f"=H{base+1}+H{base+2}"],
         ["Status", f"=IF(B5<{strike},\"ITM\",\"OTM\")"],
-        ["Intrinsic Value", f"=MAX(0,{strike}-B5)*E{base+7}*100"],
+        ["Intrinsic Value", _intrinsic("Put", strike, _units(put), f"E{base+7}")],
         ["Time Value", f"=H{base+2}-H{base+5}"],
         ["TV Ann Yield",
          f"=IFERROR(IF(E{base+6}>0,"
@@ -531,7 +565,7 @@ def build_closed_sections(ticker, open_positions, last_row,
                  else "OTM" if lc.get("itm_at_close") is False else ""],
                 ["Closed By",         lc.get("disposition", "")],
                 ["Missed Upside",
-                 f"=MAX(0,B5-{lc['strike']})*{lc['contracts']}*100"
+                 _intrinsic("Call", lc['strike'], _units(lc), lc['contracts'])
                  if lc.get("disposition") == "Assigned" and lc.get("strike") and lc.get("contracts")
                  else ""],
                 ["", ""],
@@ -572,7 +606,7 @@ def build_closed_sections(ticker, open_positions, last_row,
                  else "OTM" if lp.get("itm_at_close") is False else ""],
                 ["Closed By",         lp.get("disposition", "")],
                 ["Assignment Loss",
-                 f"=MAX(0,{lp['strike']}-B5)*{lp['contracts']}*100"
+                 _intrinsic("Put", lp['strike'], _units(lp), lp['contracts'])
                  if lp.get("disposition") == "Assigned" and lp.get("strike") and lp.get("contracts")
                  else ""],
                 ["", ""],
