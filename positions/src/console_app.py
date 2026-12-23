@@ -553,11 +553,12 @@ def _clear_caches():
 _RUN_COLS = [3, 2, 3, 2, 2, 1.4, 2]
 
 #: Lines of the live tail sent per output line, and the pixel height of the
-#: box holding it. The tail is short enough to fit without scrolling, so
-#: the newest line is always the visible one; the finished log is written
-#: whole into the same box, which scrolls.
-_LIVE_TAIL = 14
-_LOG_HEIGHT = 280
+#: box holding it. The tail plus the two lines the run status adds is short
+#: enough to fit without scrolling (about 20px a line), so the newest line
+#: is always visible; the finished log is written whole into the same box,
+#: which scrolls. Change the two together.
+_LIVE_TAIL = 26
+_LOG_HEIGHT = 560
 
 #: Progress is read off the tracker's own stdout. Nothing in the tracker
 #: was changed to enable this, deliberately: `history.tracker_runs()`
@@ -645,12 +646,32 @@ def _duration(seconds: float) -> str:
 
 
 def _run_label(s: dict) -> str:
-    """One-line verdict for a finished run, used as the status header."""
+    """One-line verdict for a finished run."""
     who = ", ".join(s["accounts"])
     dur = _duration(s["seconds"])
     if s["ok"]:
-        return f"✅ {who} — {s['tickers']} ticker(s) in {dur}"
-    return f"❌ {who} — exited with code {s['code']} after {dur}"
+        return f"SUCCEEDED: {who} — {s['tickers']} ticker(s) in {dur}"
+    return f"FAILED: {who} — exited with code {s['code']} after {dur}"
+
+
+#: state -> (icon, the st.* box that gives the banner its color)
+_RUN_STATES = {
+    "running": ("⏳", "info"),
+    "ok": ("✅", "success"),
+    "failed": ("❌", "error"),
+    "interrupted": ("⚠️", "warning"),
+}
+
+
+def _show_run(status_slot, log_slot, state, text, lines):
+    """Draw the run's state: a colored banner, and the log's last line.
+
+    Both, because the banner is what catches the eye and the last line is
+    where someone reading the log already is.
+    """
+    icon, box = _RUN_STATES[state]
+    getattr(status_slot, box)(f"**{text}**", icon=icon)
+    log_slot.code("\n".join([*lines, "", f"{icon} {text}"]), language="text")
 
 
 def _render_last(status_slot, log_slot):
@@ -662,9 +683,14 @@ def _render_last(status_slot, log_slot):
     """
     s = st.session_state.get("run_summary")
     if s:
-        status_slot.markdown(_run_label(s))
-    if log_slot is not None:
-        log_slot.code("\n".join(st.session_state["run_log"]), language="text")
+        state, text = "ok" if s["ok"] else "failed", _run_label(s)
+    else:
+        # The page was touched mid-run, which ends the loop that was
+        # reading the tracker's output before it could record a result.
+        state = "interrupted"
+        text = ("INTERRUPTED: this page stopped following the run before it "
+                "finished — check History for its status")
+    _show_run(status_slot, log_slot, state, text, st.session_state["run_log"])
 
 
 def _execute_run(picked, status_slot, bar_slot, log_slot, rebuild=False):
@@ -701,10 +727,10 @@ def _execute_run(picked, status_slot, bar_slot, log_slot, rebuild=False):
         return stage
 
     def label():
-        """Account-level text, shown on the status header."""
+        """Account-level text, shown on the status banner."""
         who = acct if n_accts == 1 else \
             f"{acct} ({min(done_accts + 1, n_accts)} of {n_accts})"
-        return f"Running {who} — {detail()}"
+        return f"RUNNING: {who} — {detail()}"
 
     def fraction():
         # Accounts are weighted equally. Their ticker counts are only known
@@ -713,7 +739,8 @@ def _execute_run(picked, status_slot, bar_slot, log_slot, rebuild=False):
         part = (tick_n / total) if total else 0.0
         return min((done_accts + part) / n_accts, 1.0)
 
-    status_slot.markdown(f"⏳ Starting {', '.join(names)}…")
+    _show_run(status_slot, log_slot, "running",
+              f"RUNNING: starting {', '.join(names)}…", log)
     bar_slot.progress(0.0, text=detail())
     proc = subprocess.Popen(
         argv, cwd=REPO_ROOT, stdout=subprocess.PIPE,
@@ -740,14 +767,14 @@ def _execute_run(picked, status_slot, bar_slot, log_slot, rebuild=False):
         else:
             moved = False
 
-        # The tail redraws on every line; the bar and status line only when
+        # The status and tail redraw on every line; the bar only when
         # something actually advanced, since most lines are neither. Only
         # the last few lines go out per line — sending the whole log each
         # time would make the run quadratic in its own output.
         if moved:
-            status_slot.markdown(f"⏳ {label()}")
             bar_slot.progress(fraction(), text=detail())
-        log_slot.code("\n".join(log[-_LIVE_TAIL:]), language="text")
+        _show_run(status_slot, log_slot, "running", label(),
+                  log[-_LIVE_TAIL:])
     proc.wait()
 
     tickers = sum(1 for ln in log if _TICK_RE.match(ln))
@@ -765,10 +792,10 @@ def _execute_run(picked, status_slot, bar_slot, log_slot, rebuild=False):
     )
     bar_slot.progress(1.0 if summary["ok"] else fraction(),
                       text=f"{tickers} ticker(s) across {n_accts} account(s)")
-    status_slot.markdown(_run_label(summary))
     # The full log once the run is over: cheap now that it is written once
     # rather than per line, and the box it sits in scrolls.
-    log_slot.code("\n".join(log), language="text")
+    _show_run(status_slot, log_slot, "ok" if summary["ok"] else "failed",
+              _run_label(summary), log)
 
 
 def _schwab_token_line():
