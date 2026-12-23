@@ -72,21 +72,47 @@ def _fresh_http():
 #: all, enough to ride out a Wi-Fi drop or VPN reconnect mid-run.
 _MAX_DELAY = 60
 
+#: Google-side failures that clear on their own ("try again in 30 seconds").
+_SERVER_ERRORS = {500, 502, 503, 504}
+
+
+def _already_applied(error) -> bool:
+    """Whether a retried tab add/delete failed because it had worked before.
+
+    A dropped connection or 5xx can lose the reply to a request Google did
+    carry out. Batches are atomic, so this means the whole batch landed.
+    """
+    return (getattr(getattr(error, "resp", None), "status", None) == 400
+            and ("already exists" in str(error)
+                 or "No sheet with id" in str(error)))
+
 
 def _execute_with_retry(request, max_retries=8):
     import socket
     delay = 10
+    reply_lost = False
     for attempt in range(max_retries):
         try:
             return request.execute()
         except Exception as e:
-            is_rate_limit = hasattr(e, "resp") and e.resp.status == 429
+            if reply_lost and _already_applied(e):
+                return {}
+            status = getattr(getattr(e, "resp", None), "status", None)
+            is_rate_limit = status == 429
+            is_server_error = status in _SERVER_ERRORS
             is_transient = isinstance(e, (ConnectionResetError, ConnectionError,
                                           TimeoutError, socket.error))
-            if (is_rate_limit or is_transient) and attempt < max_retries - 1:
-                reason = "Rate limited" if is_rate_limit else "Connection error"
+            if ((is_rate_limit or is_server_error or is_transient)
+                    and attempt < max_retries - 1):
+                if is_server_error:
+                    # Not str(e): that is a whole HTML error page.
+                    reason, detail = "Google server error", f"HTTP {status}"
+                else:
+                    reason = "Rate limited" if is_rate_limit else "Connection error"
+                    detail = e
+                reply_lost = reply_lost or not is_rate_limit
                 print(f"  {reason}, retrying in {delay}s "
-                      f"(attempt {attempt + 2} of {max_retries})... ({e})")
+                      f"(attempt {attempt + 2} of {max_retries})... ({detail})")
                 time.sleep(delay)
                 delay = min(delay * 2, _MAX_DELAY)
                 # A reset can leave the pooled socket unusable, and the

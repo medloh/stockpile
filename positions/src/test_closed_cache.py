@@ -172,6 +172,54 @@ class TestRetry:
         with pytest.raises(ConnectionResetError):
             sheets._execute_with_retry(Req(), max_retries=3)
 
+    @staticmethod
+    def _request(*outcomes):
+        """A request whose attempts raise or return each outcome in turn."""
+        class Req:
+            http, left = None, list(outcomes)
+
+            def execute(self):
+                outcome = self.left.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        return Req()
+
+    @staticmethod
+    def _http_error(status, message):
+        import json
+        from googleapiclient.errors import HttpError
+        from httplib2 import Response
+        return HttpError(
+            Response({"status": status, "content-type": "application/json"}),
+            json.dumps({"error": {"message": message}}).encode())
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    def test_server_error_retries(self, monkeypatch, capsys, status):
+        import sheets
+        monkeypatch.setattr(sheets.time, "sleep", lambda s: None)
+        req = self._request(self._http_error(status, "<html>page"), "ok")
+        assert sheets._execute_with_retry(req) == "ok"
+        out = capsys.readouterr().out
+        assert f"HTTP {status}" in out and "<html>" not in out
+
+    def test_retried_add_that_had_worked_is_success(self, monkeypatch):
+        import sheets
+        monkeypatch.setattr(sheets.time, "sleep", lambda s: None)
+        exists = 'A sheet with the name "Summary-Open" already exists.'
+        req = self._request(self._http_error(502, "Bad Gateway"),
+                            self._http_error(400, exists))
+        assert sheets._execute_with_retry(req) == {}
+
+    def test_bad_request_is_not_retried(self, monkeypatch):
+        import sheets
+        from googleapiclient.errors import HttpError
+        monkeypatch.setattr(sheets.time, "sleep", lambda s: None)
+        req = self._request(self._http_error(400, "already exists"), "ok")
+        with pytest.raises(HttpError):
+            sheets._execute_with_retry(req)
+
 
 class TestSummaryRowQuota:
     """Sheets allows 60 reads a minute. A run that keeps dozens of closed
