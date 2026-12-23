@@ -39,6 +39,7 @@ from stocks_shared.csv_merge import (
     detect_brokerage,
     file_symbols,
     latest_date,
+    matching_rows,
     merge_csv,
     norm,
 )
@@ -66,6 +67,12 @@ def _stamp(path: Path) -> float:
 @st.cache_data(show_spinner=False)
 def _tickers(path_str: str, brokerage: str, _mtime: float) -> set[str]:
     return file_symbols(path_str, brokerage)
+
+
+@st.cache_data(show_spinner=False)
+def _matching(existing: str, incoming: str, brokerage: str,
+              _m1: float, _m2: float) -> int:
+    return matching_rows(existing, incoming, brokerage)
 
 
 @st.cache_data(show_spinner=False)
@@ -112,39 +119,112 @@ def _candidates(accounts):
     return out
 
 
-def _route(path: Path, brokerage: str | None, accounts):
-    """Pick the account a candidate export belongs to.
+#: Dates and times in an export's filename, removed before looking for an
+#: account number: "..._XXX556_Transactions_20261221-124508.csv".
+_NAME_DATE_RE = re.compile(
+    r"(?<!\d)(?:20\d{6}(?:[-_]?\d{6})?|20\d{2}-\d{2}-\d{2}(?:_\d{2}-\d{2}-\d{2})?"
+    r"|20\d{2})(?!\d)"
+)
 
-    Brokerage narrows it; ticker overlap with each account's current CSV
-    picks between the several accounts most brokerages have. Overlap is
-    counted over every symbol either file mentions — dividends included —
-    not just the tickers the parser builds positions for (see
-    csv_merge.file_symbols).
+
+def _numbered_account(path: Path, accounts):
+    """The one account whose number the export's filename carries, or None.
+
+    An account's number is the trailing digits (3+) of its CSV's basename
+    or its name: `fidelity_954` matches `History_for_Account_Z00000954`.
+    """
+    runs = re.findall(r"\d{3,}", _NAME_DATE_RE.sub(" ", path.stem))
+    hits = []
+    for a in accounts:
+        numbers = {m.group() for label in (Path(a.csv).stem, a.name)
+                   if (m := re.search(r"\d{3,}$", label))}
+        if any(run.endswith(n) for run in runs for n in numbers):
+            hits.append(a)
+    return hits[0] if len(hits) == 1 else None
+
+
+def _same_brokerage(brokerage: str | None, accounts):
+    return [a for a in accounts if a.brokerage == brokerage and a.csv]
+
+
+def _leaders(scored):
+    """(best score, every account that has it)."""
+    best = max(n for n, _ in scored)
+    return best, [a for n, a in scored if n == best]
+
+
+def _route(path: Path, brokerage: str | None, accounts):
+    """Pick the account a candidate export belongs to: (account, reason).
+
+    Brokerage narrows it, then in order of strength: transactions already
+    in an account's CSV, an account number in the filename, and shared
+    tickers (dividends included — see csv_merge.file_symbols). Returns no
+    account when the evidence ties or conflicts; guessing would put one
+    account's trades in another's file, and merge verification can't tell.
     """
     if brokerage is None:
         return None, "unrecognized format"
-    same = [a for a in accounts if a.brokerage == brokerage and a.csv]
+    same = _same_brokerage(brokerage, accounts)
     if not same:
         return None, f"no {brokerage} account configured"
     if len(same) == 1:
         return same[0], f"only {brokerage} account"
 
+    numbered = _numbered_account(path, same)
+    rows, leaders = _leaders([
+        (_matching(a.csv, str(path), brokerage,
+                   _stamp(Path(a.csv)), _stamp(path)), a)
+        for a in same
+    ])
+    if rows:
+        if numbered and numbered not in leaders:
+            names = ", ".join(a.name for a in leaders)
+            return None, (f"filename says {numbered.name}, but matching "
+                          f"rows are in {names}")
+        if len(leaders) == 1:
+            return leaders[0], f"{rows} matching row(s)"
+    if numbered:
+        return numbered, "account number in filename"
+
     mine = _tickers(str(path), brokerage, _stamp(path))
     if not mine:
         return None, "no tickers found in file"
-    scored = sorted(
-        ((len(mine & _tickers(a.csv, brokerage, _stamp(Path(a.csv)))), a)
-         for a in same),
-        key=lambda s: -s[0],
-    )
-    best, acct = scored[0]
-    if best == 0:
+    shared, leaders = _leaders([
+        (len(mine & _tickers(a.csv, brokerage, _stamp(Path(a.csv)))), a)
+        for a in leaders
+    ])
+    if shared == 0:
         return None, "no ticker overlap with any account"
-    runner_up = scored[1][0] if len(scored) > 1 else 0
-    note = f"{best} ticker(s) in common"
-    if best == runner_up:
-        note += " — tied, check before merging"
-    return acct, note
+    if len(leaders) > 1:
+        return None, "tied: " + ", ".join(a.name for a in leaders)
+    return leaders[0], f"{shared} ticker(s) in common"
+
+
+def _pick_target(path: Path, brokerage: str | None, acct, note: str, accounts):
+    """The "Merges into" cell. Returns the account to merge into, or None.
+
+    Preselects the routed account; with none, stays empty until the user
+    chooses. The key carries the file's mtime so a choice made for one
+    download is not inherited by a later one with the same name.
+    """
+    same = _same_brokerage(brokerage, accounts)
+    if len(same) < 2:
+        st.caption(acct.name if acct else f"— {note}")
+        return acct
+    names = [a.name for a in same]
+    chosen = st.selectbox(
+        f"Merge {path.name} into", names,
+        index=names.index(acct.name) if acct else None,
+        placeholder="Choose account…", label_visibility="collapsed",
+        key=f"target_{path.name}_{_stamp(path)}",
+    )
+    if acct is None:
+        st.caption(f"⚠️ {note}")
+    elif chosen != acct.name:
+        st.caption(f"⚠️ suggested {acct.name}: {note}")
+    else:
+        st.caption(note)
+    return next((a for a in same if a.name == chosen), None)
 
 
 def _render_replaced(result, columns):
@@ -211,13 +291,17 @@ def _delete(path: Path) -> None:
     _clear_caches()
 
 
-def _candidate_rows(routed):
+def _candidate_rows(routed, accounts):
     """The candidate list, with archive and delete on every row.
 
     Actions live per-row rather than on a single selected file so a
     handful of stale exports can be cleared in a handful of clicks,
     without selecting each one first.
+
+    Returns (path, brokerage, account) per row, with the account the user
+    settled on rather than the routed one.
     """
+    targets = []
     head = st.columns(_ROW_COLS)
     for col, label in zip(head, ["**File**", "**Downloaded**",
                                  "**Merges into**", "**Status**", "", ""]):
@@ -229,7 +313,9 @@ def _candidate_rows(routed):
         c = st.columns(_ROW_COLS, vertical_alignment="center")
         c[0].markdown(f"`{path.name}`")
         c[1].caption(_mtime_label(path))
-        c[2].caption(acct.name if acct else f"— {note}")
+        with c[2]:
+            acct = _pick_target(path, brokerage, acct, note, accounts)
+        targets.append((path, brokerage, acct))
         c[3].caption(_merge_status(path, acct))
 
         if pending == str(path):
@@ -264,6 +350,7 @@ def _candidate_rows(routed):
         )
     else:
         st.caption("📦 archive to `input/merged/` · 🗑 delete from disk")
+    return targets
 
 
 def panel_merge(accounts):
@@ -280,7 +367,7 @@ def panel_merge(accounts):
         return
 
     routed = [(p, b, *_route(p, b, accounts)) for p, b in cands]
-    _candidate_rows(routed)
+    targets = _candidate_rows(routed, accounts)
 
     st.divider()
 
@@ -288,9 +375,12 @@ def panel_merge(accounts):
     # a file with no account has nothing to preview, and an already-merged
     # one would only preview "nothing new". Both are cleared with the row
     # actions above, so nothing is unreachable.
-    routable = [(p, b, acct) for p, b, acct, _ in routed if acct is not None]
+    routable = [t for t in targets if t[2] is not None]
     if not routable:
-        st.warning("None of these could be routed to a configured account.")
+        st.warning(
+            "No export has an account to merge into yet. Choose one under "
+            "**Merges into** where a row offers it."
+        )
         return
     labels = {}
     for p, b, acct in routable:

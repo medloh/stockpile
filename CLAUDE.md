@@ -50,7 +50,10 @@ Opens at `http://localhost:8502`, three panels over the same
   whichever run starts next, so unchanged closed tabs are rebuilt too.
 - **Merge Transactions** — finds brokerage exports sitting in `input/`
   that no account points at (top level only, so `input/one_off/` is
-  ignored), routes each to its account by format + ticker overlap, and
+  ignored), routes each to its account by format, then matching
+  transactions, then an account number in the filename, then shared
+  tickers (a tie or conflict is flagged and left for you to choose; a
+  **Merges into** dropdown overrides any routing), and
   previews the merge before writing: rows added, rows *replaced*, rows
   unchanged, rows only in the existing file, plus the transaction count
   the parser will see. Confirming backs the target up to

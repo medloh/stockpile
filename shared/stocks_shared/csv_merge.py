@@ -626,6 +626,26 @@ def file_symbols(path: str | Path, brokerage: str) -> set[str]:
     return {u for r in pf.rows if (u := _underlying(r[i]))}
 
 
+def matching_rows(existing_path: str | Path, incoming_path: str | Path,
+                  brokerage: str) -> int:
+    """How many of the incoming file's rows the existing file already has.
+
+    Matched on the same identity columns as :func:`merge_csv`. The strongest
+    routing signal there is: two accounts can hold the same tickers, but
+    they rarely share a trade. 0 on failure.
+    """
+    try:
+        spec = get_spec(brokerage)
+        keys = []
+        for path in (existing_path, incoming_path):
+            pf = read_file(path, spec)
+            keys.append(set(_keys(pf.rows,
+                                  [pf.col(c) for c in spec.identity_cols])))
+    except (MergeError, OSError, UnicodeDecodeError):
+        return 0
+    return len(keys[0] & keys[1])
+
+
 def latest_date(path: str | Path, brokerage: str) -> datetime | None:
     """Date of the newest transaction row in a CSV (None on failure/empty).
 

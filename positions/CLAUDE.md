@@ -56,6 +56,13 @@ The console never imports the tracker — a run shells out to
 `run_tracker.py` so `sheets.configure()`'s module-global state lives and
 dies in its own process. It reads `config.toml` and never writes it.
 
+Routing (`_route` in `console_app.py`) tries matching rows, then an
+account number in the filename, then shared tickers. The account number
+is the trailing 3+ digits of the account's CSV basename or `name`
+(`fidelity_954`). A tie, or a filename that contradicts the matching
+rows, selects no account: merge verification cannot detect a wrong
+target. The row's **Merges into** dropdown overrides the routing.
+
 Merging lives in `shared/stocks_shared/csv_merge.py`, not here, because
 it needs the same per-brokerage column knowledge the parsers have. Its
 `_SPECS` table names each brokerage's date column, identity columns, and
